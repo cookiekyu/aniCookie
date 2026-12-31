@@ -39,6 +39,14 @@ with [Scoop](https://scoop.sh). Start the app again after installing it.
 - If Windows Firewall asks, allowing access lets other peers connect to you, which can make
   downloads faster.
 
+### Updates
+
+From version 0.2.0 on, the app looks for a new version here on GitHub when it opens, and twice a
+day while it stays open. **Update and restart** downloads it, checks it against GitHub's
+checksum and puts it in place of the old one. Your settings, downloads and watch list stay. Turn
+the looking off, or do it by hand, under **Settings**. Keep `anicookie.exe` in a folder you can
+write to, so not in `C:\Program Files`.
+
 ## Build
 
 Needs Rust, git and Visual Studio 2022 with "Desktop development with C++".
@@ -56,7 +64,10 @@ The finished program is `target\release\anicookie.exe`.
 .\release.ps1
 ```
 
-This puts two files in `target\publish`. Attach both to the release on GitHub:
+Raise `version` in `Cargo.toml` first, and give the release the same number as its tag, such as
+`v0.2.0`. That is how the app knows there is an update.
+
+The script puts two files in `target\publish`. Attach both to the release on GitHub, without renaming them:
 
 - `anicookie.exe`, built without your Windows user name in it
 - `THIRD-PARTY-NOTICES.txt`, the licenses of libtorrent and the other libraries in the
@@ -204,10 +215,12 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/watch.rs` | The Watch page and the page of each show |
 | `src/app/past.rs` | The history on the Watch page |
 | `src/app/presence.rs` | What the Discord status says |
+| `src/app/updates.rs` | Offers new versions of the app |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
 | `src/discord.rs` | Sends the status to the Discord program |
+| `src/update.rs` | Finds, checks and installs new versions |
 | `src/moving.rs` | Takes over the data from the old name |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |

@@ -3,6 +3,7 @@ mod following;
 mod past;
 mod presence;
 mod sync;
+mod updates;
 mod watch;
 pub mod window;
 
@@ -68,6 +69,7 @@ enum Event {
     PickedFolder(PathBuf),
     Played(Progress),
     PlayFailed(String),
+    Update(updates::News),
     StreamReady { hash: String, title: String, result: Result<(Vec<u8>, TorrentInfo)> },
     StreamClosed { path: PathBuf, problem: Option<String> },
     LookedUp { key: String, result: Result<Option<Show>> },
@@ -238,6 +240,7 @@ pub struct App {
     discord: Discord,
     /// What the Discord status is about.
     watching: Option<presence::Watching>,
+    updates: updates::Updates,
     pack: Option<Pack>,
     /// Whether watched streams left over from last time were cleaned up.
     tidied: bool,
@@ -324,6 +327,7 @@ impl App {
             playing: HashSet::new(),
             discord: Discord::new(),
             watching: None,
+            updates: updates::Updates::new(),
             pack: None,
             tidied: false,
             settings_path,
@@ -681,6 +685,7 @@ impl App {
                     }
                 }
                 Event::PlayFailed(text) => self.error(text),
+                Event::Update(news) => self.update_news(ctx, news),
                 Event::StreamReady { hash, title, result } => {
                     self.fetching.remove(&hash);
                     match result {
@@ -1524,6 +1529,7 @@ impl App {
             });
             ui.end_row();
         });
+        settings_group(ui, "Updates", |ui| self.update_setting(ui));
         ui.horizontal(|ui| {
             let changed = self.draft != self.settings;
             if ui.add_enabled(changed, theme::primary("Save")).clicked() {
@@ -1549,6 +1555,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
         self.check_follows(ctx);
+        self.check_updates(ctx, false);
         self.update_presence();
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -1564,6 +1571,7 @@ impl eframe::App for App {
         let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin { left: 28, ..Default::default() });
         egui::Panel::top("tabs").frame(nav).exact_size(60.0).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         self.message_bar(ui);
+        self.update_bar(ui);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(colors(ui).background)).show(ui, |ui| {
             if self.tab == Tab::Watch {
                 return self.watch_tab(ui); // its banners reach the edges

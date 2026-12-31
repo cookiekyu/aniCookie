@@ -24,6 +24,8 @@ pub struct Settings {
     pub anilist: bool,
     /// Show what you are watching on your Discord profile.
     pub discord: bool,
+    /// Look for new versions without being asked.
+    pub updates: bool,
     /// The `id` of one of the palettes.
     pub theme: String,
     /// The size of the window when the app opens, in pixels.
@@ -47,6 +49,7 @@ impl Default for Settings {
             default_player: false,
             anilist: true,
             discord: false,
+            updates: true,
             theme: "auto".into(),
             resolution: [1280, 720],
         }

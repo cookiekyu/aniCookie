@@ -16,6 +16,7 @@ mod settings;
 mod stream;
 mod theme;
 mod titles;
+mod update;
 mod wanted;
 
 use std::fs::File;
@@ -61,6 +62,9 @@ fn run() -> Result<()> {
     eframe::run_native(NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, &dir)?))))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     drop(lock);
+    if let Some(program) = update::RESTART.get() {
+        std::process::Command::new(program).spawn().context("The update is installed, but could not be started. Open the app again")?;
+    }
     Ok(())
 }
 
