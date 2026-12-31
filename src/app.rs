@@ -1,0 +1,1530 @@
+mod watch;
+
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use eframe::egui::{self, Align, Button, Color32, Key, Layout, ProgressBar, RichText, Sense, Ui};
+use egui_extras::{Column, TableBuilder};
+
+use crate::anilist::{self, Show, Shows};
+use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
+use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
+use crate::nyaa::{CATEGORIES, Client, FILTERS, Release};
+use crate::player::{self, Item, Progress};
+use crate::settings::Settings;
+use crate::stream::Server;
+use crate::theme::{self, colors, column, panel, section};
+use crate::titles;
+
+const ROW: f32 = 34.0;
+const TABLE_ROW: f32 = 42.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Search,
+    Downloads,
+    Watch,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SortBy {
+    Title,
+    Size,
+    Date,
+    Seeders,
+    Leechers,
+}
+
+/// Results of work done off the window's thread.
+enum Event {
+    Found { request: u64, result: Result<Vec<Release>> },
+    Fetched { hash: String, title: String, paused: bool, save_path: PathBuf, result: Result<Vec<u8>> },
+    PickedTorrents(Vec<PathBuf>),
+    PickedFolder(PathBuf),
+    Played(Progress),
+    PlayFailed(String),
+    StreamReady { hash: String, title: String, result: Result<(Vec<u8>, TorrentInfo)> },
+    StreamClosed { path: PathBuf, problem: Option<String> },
+    LookedUp { key: String, result: Result<Option<Show>> },
+    Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
+    GotPicture { of: (i64, Art), texture: Option<egui::TextureHandle> },
+    FixFound { text: String, result: Result<Vec<Show>> },
+}
+
+/// One show on the Watch page.
+struct Shelf {
+    id: String,
+    title: String,
+    show: Option<Show>,
+    /// The names in file names that led here, for correcting a wrong match.
+    keys: Vec<String>,
+    /// With the episode number, if known.
+    videos: Vec<(Video, Option<u32>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Art {
+    Cover,
+    Banner,
+}
+
+enum Picture {
+    Loading,
+    Ready(egui::TextureHandle),
+    Missing,
+}
+
+/// The window for choosing the right show by hand.
+struct Fix {
+    keys: Vec<String>,
+    text: String,
+    searching: bool,
+    found: Option<std::result::Result<Vec<Show>, String>>,
+}
+
+impl Fix {
+    fn new(shelf: &Shelf) -> Self {
+        let read = shelf.videos.first().and_then(|(v, _)| titles::guess(v).titles.into_iter().next());
+        let text = read.unwrap_or_else(|| shelf.title.clone());
+        Self { keys: shelf.keys.clone(), text, searching: false, found: None }
+    }
+}
+
+/// A torrent with several videos, kept so the next one can be streamed after this one.
+struct Pack {
+    id: String,
+    name: String,
+    data: Vec<u8>,
+    videos: Vec<FileEntry>,
+    next: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Stream,
+    Download,
+    ChooseFiles,
+}
+
+struct Message {
+    text: String,
+    error: bool,
+}
+
+pub struct App {
+    // Dropped on exit, which saves progress.
+    engine: EngineHandle,
+    client: Arc<Client>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    view: Snapshot,
+    tab: Tab,
+    message: Option<Message>,
+
+    query: String,
+    category: usize,
+    filter: usize,
+    request: u64,
+    searching: bool,
+    results: Option<Vec<Release>>,
+    sort: (SortBy, bool),
+    /// Info hashes whose torrent file is being fetched.
+    fetching: HashSet<String>,
+
+    magnet: String,
+    selected: Option<String>,
+    removing: Option<Removal>,
+
+    library: Library,
+    /// The library as shown, refreshed now and then because it checks the disk.
+    shelf: Vec<Shelf>,
+    shelf_read: Option<Instant>,
+    hide_watched: Cell<bool>,
+    /// The show whose page is open, by `Shelf::id`.
+    open: Option<String>,
+
+    anilist: Arc<anilist::Client>,
+    shows: Shows,
+    /// One lookup at a time; AniList limits requests.
+    looking_up: bool,
+    lookup_problem: Option<(String, Instant)>,
+    art: HashMap<(i64, Art), Picture>,
+    posters_dir: PathBuf,
+    fix: Option<Fix>,
+    mpv: Option<PathBuf>,
+
+    server: Server,
+    streams_dir: PathBuf,
+    /// Streamed torrents; `view.torrents` holds only the ordinary ones.
+    streams: Vec<TorrentStatus>,
+    playing: HashSet<PathBuf>,
+    pack: Option<Pack>,
+    picking: bool,
+
+    settings_path: PathBuf,
+    settings: Settings,
+    draft: Settings,
+}
+
+struct Removal {
+    id: String,
+    name: String,
+    delete_files: bool,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, dir: &Path) -> Result<Self> {
+        theme::apply(ctx);
+        let settings_path = dir.join("settings.json");
+        let (settings, problem) = Settings::load(&settings_path);
+        let (mut library, library_problem) = Library::load(dir.join("library.json"));
+        let problem = problem.or(library_problem);
+        let streams_dir = dir.join("streaming");
+        let engine = EngineHandle::start(&dir.join("torrents"), &streams_dir, settings.engine_config())?;
+        let server = Server::start(engine.commands())?;
+        // The app may have been closed before it could tidy up a finished stream.
+        for v in library.streams().cloned().collect::<Vec<_>>() {
+            let folder_exists = v.path.ancestors().any(|p| p.parent() == Some(&streams_dir) && p.exists());
+            if v.watched || !folder_exists {
+                library.remove(&v.path);
+                if let Some(source) = v.stream.filter(|_| folder_exists) {
+                    engine.send(Command::Remove { id: source.torrent, delete_files: true });
+                }
+            }
+        }
+        let (tx, rx) = channel();
+        Ok(Self {
+            engine,
+            client: Arc::new(Client::new()),
+            tx,
+            rx,
+            view: Snapshot::default(),
+            tab: Tab::Search,
+            message: problem.map(|text| Message { text, error: true }),
+            query: String::new(),
+            category: 0,
+            filter: 0,
+            request: 0,
+            searching: false,
+            results: None,
+            sort: (SortBy::Date, true),
+            fetching: HashSet::new(),
+            magnet: String::new(),
+            selected: None,
+            removing: None,
+            library,
+            shelf: Vec::new(),
+            shelf_read: None,
+            hide_watched: Cell::new(false),
+            open: None,
+            anilist: Arc::new(anilist::Client::new()),
+            shows: Shows::load(dir.join("shows.json")),
+            looking_up: false,
+            lookup_problem: None,
+            art: HashMap::new(),
+            posters_dir: dir.join("posters"),
+            fix: None,
+            mpv: player::find_mpv(),
+            server,
+            streams_dir,
+            streams: Vec::new(),
+            playing: HashSet::new(),
+            pack: None,
+            picking: false,
+            settings_path,
+            draft: settings.clone(),
+            settings,
+        })
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: false });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.message = Some(Message { text: text.into(), error: true });
+    }
+
+    /// Runs `work` on another thread and wakes the window when it is done.
+    fn spawn(&self, ctx: &egui::Context, work: impl FnOnce() -> Option<Event> + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(event) = work() {
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn search(&mut self, ctx: &egui::Context) {
+        self.request += 1;
+        self.searching = true;
+        self.message = None;
+        let (request, client, query) = (self.request, self.client.clone(), self.query.trim().to_owned());
+        let (category, filter) = (CATEGORIES[self.category].0, FILTERS[self.filter].0);
+        self.spawn(ctx, move || Some(Event::Found { request, result: client.search(&query, category, filter) }));
+    }
+
+    fn fetch(&mut self, ctx: &egui::Context, release: Release, paused: bool) {
+        let Some(save_path) = self.download_dir() else { return };
+        self.fetching.insert(release.info_hash.clone());
+        let client = self.client.clone();
+        self.spawn(ctx, move || {
+            let result = client.torrent_file(&release);
+            Some(Event::Fetched { hash: release.info_hash, title: release.title, paused, save_path, result })
+        });
+    }
+
+    fn fetch_stream(&mut self, ctx: &egui::Context, release: Release) {
+        if self.mpv.is_none() {
+            return self.error("Streaming needs the mpv player. Install it from mpv.io, then restart this app.");
+        }
+        self.message = None;
+        self.fetching.insert(release.info_hash.clone());
+        let client = self.client.clone();
+        self.spawn(ctx, move || {
+            let result = client.torrent_file(&release).and_then(|data| {
+                let info = read_torrent(&data)?;
+                Ok((data, info))
+            });
+            Some(Event::StreamReady { hash: release.info_hash, title: release.title, result })
+        });
+    }
+
+    /// Adds the torrent and lists the video. Returns the video's path.
+    fn begin_stream(&mut self, id: &str, name: &str, data: Vec<u8>, file: &FileEntry) -> PathBuf {
+        // A fresh folder each time, so nothing collides with files still being deleted.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let save_path = self.streams_dir.join(format!("{id}-{}", now.as_millis()));
+        let path = save_path.join(&file.path);
+        self.engine.send(Command::Stream { data: Some(data), id: id.into(), index: file.index, save_path });
+        self.library.add_stream(
+            Finished { path: path.clone(), group: name.into(), size: file.size as u64 },
+            StreamSource { torrent: id.into(), index: file.index },
+        );
+        self.library_changed();
+        self.tab = Tab::Watch;
+        self.open = Some(stream_page(id));
+        path
+    }
+
+    fn play_stream(&mut self, ctx: &egui::Context, path: &Path) {
+        let Some(video) = self.library.get(path).cloned() else { return };
+        let (Some(source), Some(mpv)) = (video.stream.clone(), self.mpv.clone()) else {
+            return self.error("Streaming needs the mpv player. Install it from mpv.io, then restart this app.");
+        };
+        if !self.playing.insert(path.to_owned()) {
+            return;
+        }
+        let url = self.server.url(&source.torrent, source.index);
+        let item = Item { path: path.to_owned(), url: Some(url), start: video.resume_at() };
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        self.spawn(ctx, move || {
+            let path = item.path.clone();
+            let result = player::play(&mpv, &[item], &[], |p| {
+                let _ = tx.send(Event::Played(p));
+                wake.request_repaint();
+            });
+            Some(Event::StreamClosed { path, problem: result.err().map(|e| format!("{e:#}")) })
+        });
+    }
+
+    fn stream_from_pack(&mut self, ctx: &egui::Context, index: i32) {
+        self.picking = false;
+        let Some(pack) = &self.pack else { return };
+        let Some(file) = pack.videos.iter().find(|f| f.index == index).cloned() else { return };
+        let (id, name, data) = (pack.id.clone(), pack.name.clone(), pack.data.clone());
+        let path = self.begin_stream(&id, &name, data, &file);
+        self.play_stream(ctx, &path);
+    }
+
+    fn stream_ready(&mut self, ctx: &egui::Context, data: Vec<u8>, info: TorrentInfo) {
+        let mut videos: Vec<FileEntry> =
+            info.files.into_iter().filter(|f| f.size > 0 && is_video(Path::new(&f.path))).collect();
+        videos.sort_by(|a, b| natural(&a.path, &b.path));
+        match &videos[..] {
+            [] => self.error(format!("{} has no video that can be streamed. You can still download it.", info.name)),
+            [only] => {
+                let path = self.begin_stream(&info.id, &info.name, data, only);
+                self.play_stream(ctx, &path);
+            }
+            _ => {
+                self.pack = Some(Pack { id: info.id, name: info.name, data, videos, next: None });
+                self.picking = true;
+            }
+        }
+    }
+
+    /// Watched to the end: delete it. Otherwise keep it, but stop using the network.
+    fn stream_closed(&mut self, path: &Path, problem: Option<String>) {
+        self.playing.remove(path);
+        let Some(video) = self.library.get(path).cloned() else { return };
+        let Some(source) = video.stream.clone() else { return };
+        if !video.watched {
+            self.engine.send(Command::Pause(source.torrent));
+            if let Some(text) = problem {
+                self.error(text);
+            }
+            return;
+        }
+        self.delete_stream(&source.torrent);
+        self.info(format!("Finished {}. Its temporary files are deleted.", video.name()));
+        if let Some(pack) = self.pack.as_mut().filter(|p| p.id == source.torrent) {
+            let at = pack.videos.iter().position(|f| f.index == source.index);
+            pack.next = at.and_then(|i| pack.videos.get(i + 1)).map(|f| f.index);
+            self.picking = pack.next.is_some();
+        }
+    }
+
+    fn delete_stream(&mut self, torrent: &str) {
+        let of_torrent = |v: &&Video| v.stream.as_ref().is_some_and(|s| s.torrent == torrent);
+        for path in self.library.streams().filter(of_torrent).map(|v| v.path.clone()).collect::<Vec<_>>() {
+            self.library.remove(&path);
+        }
+        self.engine.send(Command::Remove { id: torrent.into(), delete_files: true });
+        self.library_changed();
+    }
+
+    fn pick_dialog(&mut self, ctx: &egui::Context) {
+        let Some(pack) = self.pack.as_ref().filter(|_| self.picking) else { return };
+        let (mut chosen, mut close) = (None, false);
+        let modal = theme::modal(ctx, "pick").show(ctx, |ui| {
+            ui.set_width(640.0);
+            let next = pack.next.and_then(|n| pack.videos.iter().find(|f| f.index == n));
+            ui.heading(if next.is_some() { "Watch the next one?" } else { "Which video do you want to stream?" });
+            ui.label(&pack.name);
+            ui.add_space(8.0);
+            if let Some(f) = next {
+                if ui.button(format!("Stream {}", file_name(&f.path))).clicked() {
+                    chosen = Some(f.index);
+                }
+                ui.add_space(8.0);
+                ui.weak("Or pick another:");
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, ROW, pack.videos.len(), |ui, range| {
+                for f in &pack.videos[range] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([80.0, 32.0], egui::Label::new(size(f.size)));
+                        if ui.add(Button::new(file_name(&f.path)).truncate()).clicked() {
+                            chosen = Some(f.index);
+                        }
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            close = ui.button("Close").clicked();
+        });
+        close |= modal.should_close();
+        if let Some(index) = chosen {
+            self.stream_from_pack(ctx, index);
+        } else if close {
+            self.picking = false;
+        }
+    }
+
+    fn download_dir(&mut self) -> Option<PathBuf> {
+        let dir = self.settings.download_dir.clone();
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                self.error(format!("Cannot use the download folder {}: {e}", dir.display()));
+                None
+            }
+        }
+    }
+
+    fn add_magnet(&mut self) {
+        let uri = self.magnet.trim().to_owned();
+        if !uri.starts_with("magnet:") {
+            self.error("That is not a magnet link. It should start with \"magnet:\".");
+        } else if let Some(save_path) = self.download_dir() {
+            self.message = None;
+            self.engine.send(Command::AddMagnet { uri, save_path, paused: false });
+            self.magnet.clear();
+        }
+    }
+
+    fn select(&mut self, id: Option<String>) {
+        self.selected = id.clone();
+        self.engine.send(Command::Select(id));
+    }
+
+    fn handle_events(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                // Ignore answers to searches that were replaced by a newer one.
+                Event::Found { request, result } if request == self.request => {
+                    self.searching = false;
+                    match result {
+                        Ok(found) => {
+                            self.results = Some(found);
+                            self.sort_results();
+                        }
+                        Err(e) => self.error(format!("Search failed: {e:#}")),
+                    }
+                }
+                Event::Found { .. } => {}
+                Event::Fetched { hash, title, paused, save_path, result } => {
+                    self.fetching.remove(&hash);
+                    match result {
+                        Ok(data) => {
+                            self.engine.send(Command::AddFile { data, save_path, paused });
+                            if paused {
+                                self.tab = Tab::Downloads;
+                                self.select(Some(hash));
+                                self.info("Untick the files you don't want, then press Start.");
+                            } else {
+                                self.info(format!("Added {title}"));
+                            }
+                        }
+                        Err(e) => self.error(format!("Could not get {title}: {e:#}")),
+                    }
+                }
+                Event::PickedTorrents(paths) => {
+                    let Some(save_path) = self.download_dir() else { continue };
+                    for path in paths {
+                        match std::fs::read(&path) {
+                            Ok(data) => {
+                                self.engine.send(Command::AddFile { data, save_path: save_path.clone(), paused: false })
+                            }
+                            Err(e) => self.error(format!("Could not read {}: {e}", path.display())),
+                        }
+                    }
+                }
+                Event::PickedFolder(path) => self.draft.download_dir = path,
+                Event::Played(p) => {
+                    self.library.set_progress(&p.path, p.position, p.duration, p.ended);
+                    self.library_changed();
+                }
+                Event::PlayFailed(text) => self.error(text),
+                Event::StreamReady { hash, title, result } => {
+                    self.fetching.remove(&hash);
+                    match result {
+                        Ok((data, info)) => self.stream_ready(ctx, data, info),
+                        Err(e) => self.error(format!("Could not get {title}: {e:#}")),
+                    }
+                }
+                Event::StreamClosed { path, problem } => self.stream_closed(&path, problem),
+                Event::LookedUp { key, result } => {
+                    self.looking_up = false;
+                    match result {
+                        Ok(show) => {
+                            self.lookup_problem = None;
+                            self.set_show(&[key], show, false);
+                        }
+                        Err(e) => self.lookup_problem = Some((format!("{e:#}"), Instant::now())),
+                    }
+                }
+                Event::Refreshed { ids, result } => {
+                    self.looking_up = false;
+                    match result {
+                        Ok(shows) => {
+                            if let Err(e) = self.shows.refresh(&ids, shows) {
+                                self.error(format!("{e:#}"));
+                            }
+                            self.shelf_read = None;
+                        }
+                        Err(e) => self.lookup_problem = Some((format!("{e:#}"), Instant::now())),
+                    }
+                }
+                Event::GotPicture { of, texture } => {
+                    self.art.insert(of, texture.map_or(Picture::Missing, Picture::Ready));
+                }
+                Event::FixFound { text, result } => {
+                    if let Some(fix) = self.fix.as_mut().filter(|f| f.text == text) {
+                        fix.searching = false;
+                        fix.found = Some(result.map_err(|e| format!("{e:#}")));
+                    }
+                }
+            }
+        }
+        self.view = self.engine.snapshot();
+        let dir = &self.streams_dir;
+        let is_stream = |t: &TorrentStatus| Path::new(&t.save_path).parent() == Some(dir);
+        (self.streams, self.view.torrents) = std::mem::take(&mut self.view.torrents).into_iter().partition(is_stream);
+        let mut finished = std::mem::take(&mut self.view.finished);
+        finished.retain(|f| !f.path.starts_with(dir));
+        if self.library.add(finished) {
+            self.library_changed();
+        }
+        if let Some(text) = self.view.messages.pop() {
+            self.error(text);
+        }
+    }
+
+    fn library_changed(&mut self) {
+        self.shelf_read = None;
+        if let Err(e) = self.library.save() {
+            self.error(format!("{e:#}"));
+        }
+    }
+
+    /// Plays the first path; mpv then carries on with the rest.
+    fn play(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
+        let Some(first) = paths.first() else { return };
+        if !first.is_file() {
+            return self.error(format!("{} is no longer there", first.display()));
+        }
+        self.message = None;
+        let Some(mpv) = self.mpv.clone().filter(|_| !self.settings.default_player) else {
+            if let Err(e) = opener::open(first) {
+                self.error(format!("Could not open the video: {e}"));
+            }
+            return;
+        };
+        let items: Vec<Item> = paths
+            .iter()
+            .map(|p| Item { path: p.clone(), url: None, start: self.library.get(p).and_then(Video::resume_at) })
+            .collect();
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        self.spawn(ctx, move || {
+            let result = player::play(&mpv, &items, &[], |p| {
+                let _ = tx.send(Event::Played(p));
+                wake.request_repaint();
+            });
+            result.err().map(|e| Event::PlayFailed(format!("{e:#}")))
+        });
+    }
+
+    /// Regroups the library by show, and asks AniList about names it has not seen yet.
+    fn refresh_shelf(&mut self, ctx: &egui::Context) {
+        if self.shelf_read.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.shelf_read = Some(Instant::now());
+        let mut unknown: Option<(String, titles::Guess)> = None;
+        let mut shelf: Vec<Shelf> = Vec::new();
+        let streams = self.library.streams().map(|v| (None, v.clone())).collect::<Vec<_>>();
+        let kept = self.library.groups().into_iter().flat_map(|(g, videos)| videos.into_iter().map(move |v| (Some(g.clone()), v)));
+        for (group, video) in kept.chain(streams) {
+            let guess = titles::guess(&video);
+            let key = guess.key();
+            let show = key.as_deref().filter(|_| self.settings.anilist).and_then(|k| self.shows.get(k)).cloned();
+            if let Some(key) = &key
+                && unknown.is_none()
+                && self.shows.needs_lookup(key)
+            {
+                unknown = Some((key.clone(), guess.clone()));
+            }
+            // Streams are listed separately; they only need the lookup.
+            let Some(group) = group else { continue };
+            let id = show.as_ref().map_or_else(|| format!("group {group}"), |s| format!("show {}", s.id));
+            let at = shelf.iter().position(|s| s.id == id).unwrap_or_else(|| {
+                let title = show.as_ref().map_or(group, |s| s.title().to_owned());
+                shelf.push(Shelf { id, title, show, keys: Vec::new(), videos: Vec::new() });
+                shelf.len() - 1
+            });
+            if let Some(key) = key.filter(|k| !shelf[at].keys.contains(k)) {
+                shelf[at].keys.push(key);
+            }
+            shelf[at].videos.push((video, guess.episode));
+        }
+        for s in shelf.iter_mut().filter(|s| s.show.is_some()) {
+            // Files without a number, such as extras, go last.
+            s.videos.sort_by(|(a, x), (b, y)| {
+                x.unwrap_or(u32::MAX).cmp(&y.unwrap_or(u32::MAX)).then_with(|| natural(&a.name(), &b.name()))
+            });
+        }
+        self.shelf = shelf;
+
+        if !self.settings.anilist {
+            return;
+        }
+        let waiting = self.lookup_problem.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(90));
+        if !self.looking_up && !waiting {
+            let client = self.anilist.clone();
+            let outdated = self.shows.outdated();
+            if let Some((key, guess)) = unknown {
+                self.looking_up = true;
+                self.spawn(ctx, move || Some(Event::LookedUp { key, result: client.find(&guess) }));
+            } else if !outdated.is_empty() {
+                self.looking_up = true;
+                self.spawn(ctx, move || {
+                    let result = client.by_id(&outdated);
+                    Some(Event::Refreshed { ids: outdated, result })
+                });
+            }
+        }
+        let streamed = self.streams.iter().filter_map(|t| self.stream_shelf(t).show);
+        let shows: Vec<Show> = self.shelf.iter().filter_map(|s| s.show.clone()).chain(streamed).collect();
+        for show in shows {
+            self.load_art(ctx, &show, Art::Cover);
+        }
+    }
+
+    /// Loads a picture once; later calls do nothing.
+    fn load_art(&mut self, ctx: &egui::Context, show: &Show, art: Art) {
+        let of = (show.id, art);
+        let (url, name) = match art {
+            Art::Cover => (show.poster.clone(), show.id.to_string()),
+            Art::Banner => (show.banner.clone(), format!("{}-banner", show.id)),
+        };
+        if url.is_empty() || self.art.contains_key(&of) {
+            return;
+        }
+        self.art.insert(of, Picture::Loading);
+        let (client, file, textures) = (self.anilist.clone(), self.posters_dir.join(&name), ctx.clone());
+        self.spawn(ctx, move || {
+            let image = client.picture(&url, &file).ok();
+            let texture = image.map(|i| textures.load_texture(name, i, egui::TextureOptions::LINEAR));
+            Some(Event::GotPicture { of, texture })
+        });
+    }
+
+    fn set_show(&mut self, keys: &[String], show: Option<Show>, chosen: bool) {
+        if let Err(e) = self.shows.set(keys, show, chosen) {
+            self.error(format!("{e:#}"));
+        }
+        self.shelf_read = None;
+    }
+
+    fn fix_search(&mut self, ctx: &egui::Context) {
+        let Some(fix) = &mut self.fix else { return };
+        fix.searching = true;
+        fix.found = None;
+        let (client, text) = (self.anilist.clone(), fix.text.clone());
+        self.spawn(ctx, move || {
+            let result = client.search(text.trim());
+            Some(Event::FixFound { text, result })
+        });
+    }
+
+    fn fix_dialog(&mut self, ctx: &egui::Context) {
+        let Some(fix) = &mut self.fix else { return };
+        let (mut search, mut close) = (false, false);
+        let mut choice: Option<Option<Show>> = None;
+        let modal = theme::modal(ctx, "fix").show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.visuals_mut().extreme_bg_color = colors(ui).background;
+            let title = ui.heading("Which show is this?");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let field = ui.add(theme::field(&mut fix.text).desired_width(400.0)).labelled_by(title.id);
+                if field.changed() {
+                    fix.searching = false; // the running search is for the old text
+                }
+                search = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                search |= ui.add_enabled(!fix.text.trim().is_empty(), Button::new("Search")).clicked();
+                if fix.searching {
+                    ui.spinner();
+                }
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| match &fix.found {
+                Some(Ok(shows)) if shows.is_empty() => _ = ui.label("Nothing found. Try the Japanese or English name."),
+                Some(Ok(shows)) => {
+                    for show in shows {
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new(show.title()).truncate()).on_hover_text(&show.romaji).clicked() {
+                                choice = Some(Some(show.clone()));
+                            }
+                            ui.weak(show.facts());
+                        });
+                    }
+                }
+                Some(Err(e)) => _ = ui.colored_label(ui.visuals().error_fg_color, e),
+                None => {}
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Use file names instead").clicked() {
+                    choice = Some(None);
+                }
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        close |= modal.should_close();
+        if let Some(show) = choice {
+            let keys = std::mem::take(&mut fix.keys);
+            self.fix = None;
+            // The show's page moves with it, but a stream keeps its own.
+            if self.open.as_ref().is_some_and(|id| !id.starts_with("stream ")) {
+                self.open = show.as_ref().map(|s| format!("show {}", s.id));
+            }
+            self.set_show(&keys, show, true);
+        } else if close {
+            self.fix = None;
+        } else if search {
+            self.fix_search(ctx);
+        }
+    }
+
+    fn sort_results(&mut self) {
+        let (by, descending) = self.sort;
+        if let Some(results) = &mut self.results {
+            results.sort_by(|a, b| {
+                let order = match by {
+                    SortBy::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    SortBy::Size => a.size.cmp(&b.size),
+                    SortBy::Date => a.date.cmp(&b.date),
+                    SortBy::Seeders => a.seeders.cmp(&b.seeders),
+                    SortBy::Leechers => a.leechers.cmp(&b.leechers),
+                };
+                if descending { order.reverse() } else { order }.then(Ordering::Equal)
+            });
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let count = self.view.torrents.len();
+            let downloads = if count == 0 { "Downloads".into() } else { format!("Downloads ({count})") };
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(theme::bold("Nyaa", 19.0).color(theme::NAV_LINE));
+            ui.label(theme::bold(" Downloader", 19.0).color(theme::NAV_ACTIVE));
+            ui.add_space(30.0);
+            for (tab, name) in [
+                (Tab::Search, "Search"),
+                (Tab::Watch, "Watch"),
+                (Tab::Downloads, downloads.as_str()),
+                (Tab::Settings, "Settings"),
+            ] {
+                if theme::nav_link(ui, name, self.tab == tab).clicked() {
+                    self.tab = tab;
+                    self.open = None;
+                    if self.message.as_ref().is_some_and(|m| !m.error) {
+                        self.message = None; // hints belong to the page they came from
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let all = || self.view.torrents.iter().chain(&self.streams);
+                let down: i64 = all().map(|t| i64::from(t.down_rate)).sum();
+                let up: i64 = all().map(|t| i64::from(t.up_rate)).sum();
+                let speed = format!("Down {}   Up {}", rate(down), rate(up));
+                ui.label(RichText::new(speed).color(theme::NAV_TEXT));
+            });
+        });
+    }
+
+    fn message_bar(&mut self, ui: &mut Ui) {
+        let Some(message) = &self.message else { return };
+        let text = RichText::new(&message.text);
+        let text = if message.error { text.color(ui.visuals().error_fg_color) } else { text };
+        let mut dismissed = false;
+        let frame = egui::Frame::new().fill(colors(ui).raised).inner_margin(egui::Margin::symmetric(28, 8));
+        egui::Panel::bottom("message").frame(frame).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                dismissed = ui.button("Dismiss").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
+            });
+        });
+        if dismissed {
+            self.message = None;
+        }
+    }
+
+    fn search_tab(&mut self, ui: &mut Ui) {
+        let mut go = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            ui.vertical(|ui| {
+                let label = ui.label(theme::bold("Search", 14.0));
+                let field = ui.add(theme::field(&mut self.query).hint_text("Search Nyaa").desired_width(300.0)).labelled_by(label.id);
+                go = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            });
+            ui.vertical(|ui| {
+                let label = ui.label(theme::bold("Category", 14.0));
+                let selected = CATEGORIES[self.category].1;
+                egui::ComboBox::from_id_salt("category").width(230.0).selected_text(selected).show_ui(ui, |ui| {
+                    for (i, (_, name)) in CATEGORIES.iter().enumerate() {
+                        ui.selectable_value(&mut self.category, i, *name);
+                    }
+                }).response.labelled_by(label.id);
+            });
+            ui.vertical(|ui| {
+                let label = ui.label(theme::bold("Filter", 14.0));
+                let selected = FILTERS[self.filter].1;
+                egui::ComboBox::from_id_salt("filter").width(130.0).selected_text(selected).show_ui(ui, |ui| {
+                    for (i, (_, name)) in FILTERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.filter, i, *name);
+                    }
+                }).response.labelled_by(label.id);
+            });
+            ui.vertical(|ui| {
+                ui.label(theme::bold(" ", 14.0));
+                ui.horizontal(|ui| {
+                    go |= ui.add(theme::primary("Search").min_size([90.0, 32.0].into())).clicked();
+                    if self.searching {
+                        ui.spinner();
+                    }
+                });
+            });
+        });
+        if go {
+            self.search(ui.ctx());
+        }
+        ui.add_space(18.0);
+
+        let Some(results) = &self.results else {
+            ui.weak("Search for something, or leave the box empty to see the newest uploads.");
+            return;
+        };
+        if results.is_empty() {
+            ui.label("Nothing found. Try fewer words, another category or no filter.");
+            return;
+        }
+        section(ui, "Results");
+        ui.weak(if results.len() >= 75 {
+            "Showing the 75 newest matches, which is all Nyaa's feed provides. Add words to narrow it down.".to_owned()
+        } else {
+            format!("{} found", results.len())
+        });
+
+        let known: HashSet<&str> = self.view.torrents.iter().map(|t| t.id.as_str()).collect();
+        let mut sort = self.sort;
+        let streaming: HashSet<&str> = self.streams.iter().map(|t| t.id.as_str()).collect();
+        let mut chosen: Option<(Release, Choice)> = None;
+        let mut show_streams = false;
+        let (good, bad) = (colors(ui).good, colors(ui).bad);
+        panel(ui, |ui| TableBuilder::new(ui)
+            .id_salt("results")
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(80.0))
+            .column(Column::exact(125.0))
+            .column(Column::exact(75.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(300.0))
+            .header(ROW, |mut header| {
+                for (name, by) in [
+                    ("Title", SortBy::Title),
+                    ("Size", SortBy::Size),
+                    ("Date (UTC)", SortBy::Date),
+                    ("Seeders", SortBy::Seeders),
+                    ("Leechers", SortBy::Leechers),
+                ] {
+                    header.col(|ui| {
+                        let arrow = if sort.0 != by { "" } else if sort.1 { " ▼" } else { " ▲" };
+                        if ui.add(Button::new(RichText::new(format!("{name}{arrow}")).strong()).frame(false)).clicked() {
+                            // Numbers start with the largest, titles with A.
+                            sort = (by, if sort.0 == by { !sort.1 } else { by != SortBy::Title });
+                        }
+                    });
+                }
+                header.col(|_| {});
+            })
+            .body(|body| {
+                body.rows(TABLE_ROW, results.len(), |mut row| {
+                    let r = &results[row.index()];
+                    row.col(|ui| {
+                        let text = RichText::new(&r.title);
+                        let (text, note) = match (r.trusted, r.remake) {
+                            (true, _) => (text.color(good), "\nTrusted uploader"),
+                            (_, true) => (text.color(bad), "\nRemake"),
+                            _ => (text, ""),
+                        };
+                        ui.add(egui::Hyperlink::from_label_and_url(text, &r.page_url).open_in_new_tab(true))
+                            .on_hover_text(format!("{}\n{}{note}", r.title, r.category));
+                    });
+                    row.col(|ui| _ = ui.label(&r.size_text));
+                    row.col(|ui| _ = ui.label(&r.date));
+                    row.col(|ui| _ = ui.colored_label(if r.seeders > 0 { good } else { bad }, r.seeders.to_string()));
+                    row.col(|ui| _ = ui.label(r.leechers.to_string()));
+                    row.col(|ui| {
+                        if known.contains(r.info_hash.as_str()) {
+                            ui.weak("In downloads");
+                        } else if streaming.contains(r.info_hash.as_str()) {
+                            show_streams |= ui.button("Show stream").clicked();
+                        } else if self.fetching.contains(&r.info_hash) {
+                            ui.spinner();
+                        } else {
+                            if is_watchable(&r.category)
+                                && ui.add(theme::primary("Stream")).on_hover_text("Watch now without keeping the files").clicked()
+                            {
+                                chosen = Some((r.clone(), Choice::Stream));
+                            }
+                            if ui.button("Download").clicked() {
+                                chosen = Some((r.clone(), Choice::Download));
+                            }
+                            if ui.button("Choose files").on_hover_text("Add without starting, to pick files first").clicked() {
+                                chosen = Some((r.clone(), Choice::ChooseFiles));
+                            }
+                        }
+                    });
+                });
+            }));
+        if sort != self.sort {
+            self.sort = sort;
+            self.sort_results();
+        }
+        if show_streams {
+            self.tab = Tab::Watch;
+        }
+        match chosen {
+            Some((release, Choice::Stream)) => self.fetch_stream(ui.ctx(), release),
+            Some((release, choice)) => self.fetch(ui.ctx(), release, choice == Choice::ChooseFiles),
+            None => {}
+        }
+    }
+
+    fn downloads_tab(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let field =
+                ui.add(theme::field(&mut self.magnet).hint_text("Paste a magnet link").desired_width(420.0));
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.add_enabled(!self.magnet.trim().is_empty(), Button::new("Add")).clicked() || entered {
+                self.add_magnet();
+            }
+            if ui.button("Open torrent file…").clicked() {
+                self.spawn(ui.ctx(), || {
+                    rfd::FileDialog::new().add_filter("Torrent", &["torrent"]).pick_files().map(Event::PickedTorrents)
+                });
+            }
+        });
+        ui.add_space(18.0);
+        section(ui, "Downloads");
+        if self.view.torrents.is_empty() {
+            ui.weak("No downloads yet. Find something on the Search page or paste a magnet link.");
+            return;
+        }
+
+        if let Some(t) = self.view.torrents.iter().find(|t| Some(&t.id) == self.selected.as_ref()).cloned() {
+            let frame = egui::Frame::new().outer_margin(egui::Margin { top: 14, bottom: 20, ..Default::default() });
+            egui::Panel::bottom("files").frame(frame).resizable(true).default_size(300.0).min_size(180.0).show_separator_line(false)
+                .show(ui, |ui| panel(ui, |ui| self.details(ui, &t)));
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| self.torrent_table(ui));
+    }
+
+    fn torrent_table(&mut self, ui: &mut Ui) {
+        let torrents = &self.view.torrents;
+        let mut clicked: Option<String> = None;
+        let mut command: Option<Command> = None;
+        let mut removing: Option<Removal> = None;
+        panel(ui, |ui| {
+            let c = colors(ui);
+            ui.visuals_mut().selection.bg_fill = c.raised.lerp_to_gamma(c.accent, 0.25);
+            ui.visuals_mut().selection.stroke.color = c.strong;
+            TableBuilder::new(ui)
+            .id_salt("torrents")
+            .striped(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(Column::exact(140.0))
+            .column(Column::exact(110.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(80.0))
+            .column(Column::exact(50.0))
+            .column(Column::exact(165.0))
+            .header(ROW, |mut header| {
+                for name in ["Name", "Progress", "Status", "Size", "Down", "Up", "Ratio", ""] {
+                    header.col(|ui| _ = ui.strong(name));
+                }
+            })
+            .body(|body| {
+                body.rows(TABLE_ROW, torrents.len(), |mut row| {
+                    let t = &torrents[row.index()];
+                    row.set_selected(self.selected.as_ref() == Some(&t.id));
+                    row.col(|ui| _ = ui.add(egui::Label::new(&t.name).truncate().selectable(false)));
+                    row.col(|ui| {
+                        ui.add(ProgressBar::new(t.progress).desired_width(80.0).fill(c.accent).desired_height(6.0));
+                        ui.add(egui::Label::new(percent(t.progress)).selectable(false));
+                    });
+                    row.col(|ui| {
+                        let label = egui::Label::new(state_text(t)).selectable(false);
+                        let label = ui.add(label);
+                        if t.error.is_empty() {
+                            label.on_hover_text(format!("{} peers, {} of them seeds", t.peers, t.seeds));
+                        } else {
+                            label.on_hover_text(&t.error);
+                        }
+                    });
+                    for text in [
+                        size(t.wanted),
+                        if t.down_rate > 0 { rate(t.down_rate.into()) } else { String::new() },
+                        if t.up_rate > 0 { rate(t.up_rate.into()) } else { String::new() },
+                        format!("{:.2}", t.ratio),
+                    ] {
+                        row.col(|ui| _ = ui.add(egui::Label::new(text).selectable(false)));
+                    }
+                    row.col(|ui| {
+                        if stopped(t.state) {
+                            let name = if t.state == State::Finished { "Seed" } else { "Start" };
+                            if ui.button(name).clicked() {
+                                command = Some(Command::Resume(t.id.clone()));
+                            }
+                        } else if ui.button("Pause").clicked() {
+                            command = Some(Command::Pause(t.id.clone()));
+                        }
+                        if ui.button("Remove").clicked() {
+                            removing = Some(Removal { id: t.id.clone(), name: t.name.clone(), delete_files: false });
+                        }
+                    });
+                    if row.response().clicked() {
+                        clicked = Some(t.id.clone());
+                    }
+                });
+            });
+        });
+        if let Some(c) = command {
+            self.engine.send(c);
+        }
+        if removing.is_some() {
+            self.removing = removing;
+        }
+        if let Some(id) = clicked {
+            let next = (self.selected.as_ref() != Some(&id)).then_some(id);
+            self.select(next);
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui, t: &TorrentStatus) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Open folder").clicked() {
+                if let Err(e) = open_folder(Path::new(&t.save_path)) {
+                    self.error(format!("{e:#}"));
+                }
+            }
+            ui.add(egui::Label::new(&t.save_path).truncate());
+        });
+        if !t.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &t.error);
+        }
+        ui.label(format!(
+            "{} of {} done, {} uploaded, {} peers ({} seeds)",
+            size(t.done), size(t.wanted), size(t.uploaded), t.peers, t.seeds
+        ));
+        ui.separator();
+
+        let ready = self.view.files_of.as_ref() == Some(&t.id);
+        if !ready || self.view.files.is_empty() {
+            ui.weak(if t.state == State::FetchingInfo { "Getting the file list from peers…" } else { "Loading files…" });
+            return;
+        }
+        let set_all = ui
+            .horizontal(|ui| {
+                let all = ui.button("Select all").clicked();
+                let none = ui.button("Select none").clicked();
+                if all { Some(true) } else if none { Some(false) } else { None }
+            })
+            .inner;
+        let set = |index, wanted| Command::SetFileWanted { id: t.id.clone(), index, wanted };
+        let files = &mut self.view.files;
+        if let Some(wanted) = set_all {
+            for f in files.iter_mut().filter(|f| f.wanted != wanted) {
+                f.wanted = wanted;
+                self.engine.send(set(f.index, wanted));
+            }
+        }
+        let mut play = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, range| {
+            for f in &mut files[range] {
+                ui.horizontal(|ui| {
+                    let fraction = if f.size > 0 { f.done as f32 / f.size as f32 } else { 1.0 };
+                    ui.add_sized([44.0, 32.0], egui::Label::new(percent(fraction)));
+                    ui.add_sized([80.0, 32.0], egui::Label::new(size(f.size)));
+                    if ui.checkbox(&mut f.wanted, &f.path).changed() {
+                        self.engine.send(set(f.index, f.wanted));
+                    }
+                    let path = Path::new(&t.save_path).join(&f.path);
+                    if self.library.get(&path).is_some() && ui.button("Play").clicked() {
+                        play = Some(path);
+                    }
+                });
+            }
+        });
+        if let Some(path) = play {
+            self.play(ui.ctx(), &[path]);
+        }
+    }
+
+    fn remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(r) = &mut self.removing else { return };
+        let (mut confirm, mut cancel) = (false, false);
+        let modal = theme::modal(ctx, "remove").show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Remove this download?");
+            ui.add_space(4.0);
+            ui.label(&r.name);
+            ui.add_space(8.0);
+            ui.checkbox(&mut r.delete_files, "Also permanently delete the downloaded files");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                confirm = ui.add(theme::primary(if r.delete_files { "Remove and delete files" } else { "Remove" })).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if confirm {
+            let command = Command::Remove { id: r.id.clone(), delete_files: r.delete_files };
+            if self.selected.as_ref() == Some(&r.id) {
+                self.selected = None;
+            }
+            self.engine.send(command);
+        }
+        if confirm || cancel || modal.should_close() {
+            self.removing = None;
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+    }
+
+    fn settings_contents(&mut self, ui: &mut Ui) {
+        settings_group(ui, "Downloads", |ui| {
+            let d = &mut self.draft;
+            ui.label("Download folder");
+            ui.horizontal(|ui| {
+                ui.label(d.download_dir.display().to_string());
+                if ui.button("Change…").clicked() {
+                    let (tx, ctx, start) = (self.tx.clone(), ui.ctx().clone(), d.download_dir.clone());
+                    std::thread::spawn(move || {
+                        if let Some(path) = rfd::FileDialog::new().set_directory(start).pick_folder() {
+                            let _ = tx.send(Event::PickedFolder(path));
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+
+            for (name, value) in [("Download limit", &mut d.download_limit), ("Upload limit", &mut d.upload_limit)] {
+                let label = ui.label(name);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(value).range(0..=2_000_000).speed(10).suffix(" KiB/s")).labelled_by(label.id);
+                    ui.weak("0 means no limit");
+                });
+                ui.end_row();
+            }
+
+            let label = ui.label("Downloads at once");
+            ui.add(egui::DragValue::new(&mut d.active_downloads).range(1..=50)).labelled_by(label.id);
+            ui.end_row();
+
+            ui.label("Seeding");
+            ui.horizontal(|ui| {
+                let label = ui.checkbox(&mut d.stop_seeding, "Stop at ratio");
+                ui.add_enabled(d.stop_seeding, egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2)).labelled_by(label.id);
+                ui.weak("1.00 means you have uploaded as much as you downloaded");
+            });
+            ui.end_row();
+
+        });
+        settings_group(ui, "Watching", |ui| {
+            let d = &mut self.draft;
+            ui.label("Video player");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.default_player, "Always use the Windows default player");
+                ui.weak(if self.mpv.is_some() { "Otherwise mpv, which remembers your position" } else { "mpv was not found" });
+            });
+            ui.end_row();
+
+            ui.label("Names and posters");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.anilist, "Get them from AniList");
+                ui.weak("Sends the show names found in your file names to anilist.co");
+            });
+            ui.end_row();
+
+        });
+        settings_group(ui, "Connection", |ui| {
+            let d = &mut self.draft;
+            let label = ui.label("Incoming port");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut d.port).range(1024..=65535)).labelled_by(label.id);
+                ui.checkbox(&mut d.port_forwarding, "Ask the router to open it (UPnP)");
+            });
+            ui.end_row();
+        });
+        ui.horizontal(|ui| {
+            let changed = self.draft != self.settings;
+            if ui.add_enabled(changed, theme::primary("Save")).clicked() {
+                match self.draft.save(&self.settings_path) {
+                    Ok(()) => {
+                        self.settings = self.draft.clone();
+                        self.engine.send(Command::Configure(self.settings.engine_config()));
+                        self.info("Settings saved. The download folder applies to new downloads.");
+                    }
+                    Err(e) => self.error(format!("{e:#}")),
+                }
+            }
+            if ui.add_enabled(changed, Button::new("Undo changes")).clicked() {
+                self.draft = self.settings.clone();
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.handle_events(&ui.ctx().clone());
+        self.refresh_shelf(ui.ctx());
+        let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin::symmetric(28, 0));
+        egui::Panel::top("tabs").frame(nav).exact_size(60.0).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        self.message_bar(ui);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(colors(ui).background)).show(ui, |ui| {
+            if self.tab == Tab::Watch {
+                return self.watch_tab(ui); // its banners reach the edges
+            }
+            ui.add_space(28.0);
+            column(ui, |ui| match self.tab {
+                Tab::Search => self.search_tab(ui),
+                Tab::Downloads => self.downloads_tab(ui),
+                _ => self.settings_tab(ui),
+            });
+        });
+        self.remove_dialog(ui.ctx());
+        self.pick_dialog(ui.ctx());
+        self.fix_dialog(ui.ctx());
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+fn settings_group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
+    section(ui, title);
+    panel(ui, |ui| {
+        egui::Grid::new(title).num_columns(2).min_col_width(140.0).spacing([24.0, 12.0]).show(ui, rows);
+    });
+    ui.add_space(18.0);
+}
+
+fn is_watchable(category: &str) -> bool {
+    let c = category.to_lowercase();
+    c.starts_with("anime") || c.starts_with("live action")
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+fn clock(seconds: f64) -> String {
+    let s = seconds as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn stopped(state: State) -> bool {
+    matches!(state, State::Paused | State::Finished | State::Error)
+}
+
+fn state_text(t: &TorrentStatus) -> &'static str {
+    match t.state {
+        State::Queued => "Queued",
+        State::FetchingInfo => "Getting info",
+        State::Checking => "Checking files",
+        State::Downloading if t.peers == 0 => "Looking for peers",
+        State::Downloading => "Downloading",
+        State::Seeding => "Seeding",
+        State::Paused => "Paused",
+        State::Finished => "Finished",
+        _ => "Error",
+    }
+}
+
+fn percent(fraction: f32) -> String {
+    // Round down, so 100% always means complete.
+    format!("{}%", (fraction * 100.0).floor())
+}
+
+fn size(bytes: i64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "KiB", "MiB", "GiB"] {
+        if value < 1024.0 {
+            return if unit == "B" { format!("{value} B") } else { format!("{value:.1} {unit}") };
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1} TiB")
+}
+
+fn rate(bytes: i64) -> String {
+    format!("{}/s", size(bytes))
+}
+
+fn open_folder(path: &Path) -> Result<()> {
+    anyhow::ensure!(path.is_dir(), "The folder {} does not exist", path.display());
+    std::process::Command::new("explorer").arg(path).spawn()?;
+    Ok(())
+}
+
+/// The `Shelf::id` of a streamed torrent.
+fn stream_page(torrent: &str) -> String {
+    format!("stream {torrent}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn formats_numbers() {
+        assert_eq!(size(512), "512 B");
+        assert_eq!(size(1_610_612_736), "1.5 GiB");
+        assert_eq!(percent(0.9999), "99%");
+        assert_eq!(percent(1.0), "100%");
+        assert_eq!(clock(754.9), "12:34");
+        assert_eq!(clock(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn a_stream_is_kept_until_watched_then_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Settings { download_dir: tmp.path().join("files"), port_forwarding: false, port: 26882, ..Default::default() };
+        settings.save(&tmp.path().join("settings.json")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, tmp.path()).unwrap();
+        let wait = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+            for _ in 0..100 {
+                app.handle_events(&ctx);
+                if done(app) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("timed out: {what}");
+        };
+        let torrent = crate::engine::tests::make_named(&tmp.path().join("src"), ["Show 1.mkv", "Show 2.mkv"], None);
+        let info = read_torrent(&torrent).unwrap();
+        app.stream_ready(&ctx, torrent.clone(), info.clone());
+        assert!(app.picking, "two videos, so it asks which");
+        app.picking = false;
+
+        let path = app.begin_stream(&info.id, &info.name, torrent, &info.files[0]);
+        let folder = tmp.path().join("streaming");
+        wait(&mut app, "listed", &|a| a.streams.len() == 1 && a.view.torrents.is_empty());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+
+        // Closed part-way: kept, but idle.
+        let tx = app.tx.clone();
+        let played = |position| Event::Played(Progress { path: path.clone(), position, duration: 1000.0, ended: false });
+        let closed = || Event::StreamClosed { path: path.clone(), problem: None };
+        tx.send(played(400.0)).unwrap();
+        tx.send(closed()).unwrap();
+        wait(&mut app, "paused", &|a| a.streams.first().is_some_and(|t| t.state == State::Paused));
+        assert_eq!(app.library.get(&path).unwrap().resume_at(), Some(400.0));
+        assert!(!app.picking);
+
+        // Finished: gone from the list and the disk, and the next one is offered.
+        tx.send(played(950.0)).unwrap();
+        tx.send(closed()).unwrap();
+        wait(&mut app, "deleted", &|a| a.streams.is_empty() && std::fs::read_dir(&folder).unwrap().count() == 0);
+        assert!(app.library.get(&path).is_none() && app.picking);
+        assert_eq!(app.pack.as_ref().unwrap().next, Some(1));
+    }
+
+    /// Saves pictures of each page to `target/screenshots`, using a real search.
+    /// `cargo test screenshots -- --ignored`
+    #[test]
+    #[ignore = "needs the network and a graphics driver"]
+    fn screenshots() {
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Settings { download_dir: tmp.path().join("files"), port_forwarding: false, port: 26881, ..Default::default() };
+        settings.save(&tmp.path().join("settings.json")).unwrap();
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .with_theme(egui::Theme::Dark)
+            .build_eframe(|cc| App::new(&cc.egui_ctx, tmp.path()).unwrap());
+        fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+            for _ in 0..300 {
+                h.step();
+                if done(h.state()) {
+                    return h.run_steps(3);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("timed out; message: {:?}", h.state().message.as_ref().map(|m| &m.text));
+        }
+        let save = |h: &mut Harness<'_, App>, name: &str| h.render().unwrap().save(out.join(name)).unwrap();
+
+        h.state_mut().query = "ubuntu".into();
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().search(&ctx);
+        wait(&mut h, |a| a.results.is_some());
+        save(&mut h, "1-search.png");
+
+        h.get_all_by_label("Choose files").next().unwrap().click();
+        wait(&mut h, |a| !a.view.files.is_empty());
+        save(&mut h, "2-downloads.png");
+
+        h.get_by_label("Remove").click();
+        h.run_steps(3);
+        save(&mut h, "3-remove.png");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+
+        let show = tmp.path().join("shows");
+        std::fs::create_dir_all(&show).unwrap();
+        let mut videos = Vec::new();
+        for (name, group) in [
+            ("[Group] Sousou no Frieren - 01 [1080p].mkv", "Frieren"),
+            ("[Group] Sousou no Frieren - 02 [1080p].mkv", "Frieren"),
+            ("[Group] Sousou no Frieren - 03 [1080p].mkv", "Frieren"),
+            ("[Other] Sousou no Frieren - 10 [720p].mkv", "Frieren 10"),
+            ("Kimi no Na wa. (2016) [BD 1080p].mkv", "Film"),
+            ("My Holiday Video In Norway 2019.mkv", "Holiday"),
+        ] {
+            std::fs::write(show.join(name), "x").unwrap();
+            videos.push(Finished { path: show.join(name), group: group.into(), size: 734_003_200 });
+        }
+        let app = h.state_mut();
+        app.library.add(videos.clone());
+        app.library.set_watched(&videos[0].path, true);
+        app.library.set_progress(&videos[1].path, 754.0, 1440.0, false);
+        app.library_changed();
+        // A real torrent with made-up contents, half watched.
+        let torrent = crate::engine::tests::make_named(&tmp.path().join("src"), ["[Group] Ao no Hako S2 - 01.mkv", "[Group] Ao no Hako S2 - 02.mkv"], None);
+        let info = read_torrent(&torrent).unwrap();
+        let file = info.files[0].clone();
+        let streamed = h.state_mut().begin_stream(&info.id, "Example", torrent.clone(), &file);
+        h.state_mut().library.set_progress(&streamed, 300.0, 1440.0, false);
+        wait(&mut h, |a| !a.streams.is_empty());
+        let pictures = |a: &App, art| {
+            a.art.iter().filter(|((_, kind), p)| *kind == art && matches!(p, Picture::Ready(_))).count()
+        };
+        wait(&mut h, |a| pictures(a, Art::Cover) == 3 && !a.looking_up && a.shelf.len() == 3);
+        // The stream just started, so its page is open.
+        h.get_by_label("Resume episode 1");
+        wait(&mut h, |a| pictures(a, Art::Banner) == 1);
+        save(&mut h, "8-stream.png");
+        h.get_by_label("← Library").click();
+        h.run_steps(3);
+        for title in ["Blue Box Season 2", "Your Name.", "Frieren: Beyond Journey’s End", "Holiday"] {
+            h.get_by_label(title);
+        }
+        h.get_by_label("Your Name.").hover();
+        h.run_steps(3);
+        save(&mut h, "5-watch.png");
+        h.get_by_label("Frieren: Beyond Journey’s End").click();
+        h.run_steps(3);
+        wait(&mut h, |a| pictures(a, Art::Banner) == 2);
+        h.get_by_label("Resume episode 2");
+        h.get_by_label("Resume 12:34");
+        h.get_by_label("Episode 10");
+        save(&mut h, "9-show.png");
+        h.get_by_label("Wrong show?").click();
+        h.run_steps(2);
+        wait(&mut h, |a| a.fix.as_ref().is_some_and(|f| f.found.is_some()));
+        save(&mut h, "7-fix.png");
+        h.get_by_label("Cancel").click();
+        h.run_steps(3);
+        ctx.set_theme(egui::Theme::Light);
+        h.run_steps(3);
+        save(&mut h, "10-light.png");
+        ctx.set_theme(egui::Theme::Dark);
+        h.state_mut().delete_stream(&info.id);
+        h.state_mut().stream_ready(&ctx, torrent, info);
+        h.run_steps(3);
+        save(&mut h, "6-pick.png");
+        h.get_by_label("Close").click();
+        h.run_steps(3);
+
+        h.get_by_label("Settings").click();
+        h.run_steps(3);
+        save(&mut h, "4-settings.png");
+    }
+}

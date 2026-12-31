@@ -1,0 +1,31 @@
+[package]
+name = "nyaa-downloader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+cxx = "1.0.206"
+directories = "6"
+eframe = "0.38.1"
+egui_extras = "0.38.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+opener = "0.8"
+quick-xml = "0.43.0"
+regex = "1"
+rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3.6.1"
+
+[build-dependencies]
+cxx-build = "1.0.206"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu"] }
+sha1 = "0.10"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

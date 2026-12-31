@@ -1,0 +1,80 @@
+# Nyaa Downloader
+
+A Windows desktop app that searches nyaa.si and downloads with a built-in
+[libtorrent](https://libtorrent.org). Written in Rust, with an
+[egui](https://github.com/emilk/egui) window. No separate torrent client is needed.
+
+Only download what you have the right to. Other peers can see your IP address,
+as with any torrent client.
+
+## Build
+
+Needs Rust, git and Visual Studio 2022 with "Desktop development with C++".
+
+```powershell
+.\setup.ps1              # once: builds libtorrent inside this folder, 15 to 20 minutes
+cargo run --release
+```
+
+The finished program is `target\release\nyaa-downloader.exe`.
+
+## Streaming
+
+**Stream** on a search result plays a video in [mpv](https://mpv.io) while it
+arrives. Nothing is kept: the files go to a temporary folder and are deleted
+when you close the player after watching at least 90%. If you stop earlier, they
+stay so you can resume from the Watch page, or press Delete there.
+
+It is still a torrent: you upload to others while watching, it needs disk space
+for the video, and it only plays smoothly if enough seeders are online.
+
+## Watching
+
+Finished videos appear on the Watch page and stay there after the download is
+removed, for as long as the file exists. With [mpv](https://mpv.io) installed,
+the app remembers your position, marks episodes as watched and goes on to the
+next one. Without it, videos open in the Windows default player and you mark
+them yourself.
+
+### Names and posters
+
+The Watch page takes proper names, posters, banners and descriptions from
+[AniList](https://anilist.co) and groups episodes by show. Click a cover to open
+its page. Dark or light follows Windows. It sends only the show name it reads from the file
+or torrent name. Answers are stored, so each show is looked up once. If a match
+is wrong, press **Wrong show?** and pick the right one. Files on disk keep their
+names, because renaming them would break seeding. Turn it off under Settings.
+
+## Good to know
+
+- Search shows the 75 newest matches. Nyaa's feed has no paging or sorting, so
+  column sorting applies to those 75.
+- Downloads and seeding stop when the window closes, and continue the next time it opens.
+- Seeding stops at ratio 1.00 by default. Change it under Settings.
+- Settings and progress are kept in `%LOCALAPPDATA%\nyaa-downloader\data`. Set
+  `NYAA_DOWNLOADER_DIR` to use another folder.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/app.rs` | The window |
+| `src/nyaa.rs` | Search and torrent files from nyaa.si |
+| `src/engine.rs` | Runs libtorrent on its own thread |
+| `src/library.rs` | Downloaded videos, positions and watched marks |
+| `src/player.rs` | Runs mpv and follows its progress |
+| `src/stream.rs` | Local video server that feeds mpv during a download |
+| `src/titles.rs` | Reads show, season and episode from file names |
+| `src/theme.rs` | Colours, fonts and cover cards, after AniList |
+| `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/anilist.rs` | Names and posters from AniList |
+| `src/settings.rs` | Settings file |
+| `native/` | C++ layer between Rust and libtorrent |
+| `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |
+
+## Tests
+
+```powershell
+cargo test                  # includes a real transfer between two local peers
+cargo test -- --ignored     # uses nyaa.si, AniList, mpv and ffmpeg; saves pictures to target\screenshots
+```
