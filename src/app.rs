@@ -1,6 +1,7 @@
 mod anime;
 mod following;
 mod past;
+mod presence;
 mod sync;
 mod watch;
 pub mod window;
@@ -19,6 +20,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::account::{Account, Watched};
 use crate::anilist::{self, Show, Shows, Update};
+use crate::discord::Discord;
 use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
 use crate::follow::{Follows, QUALITIES, quality_text};
 use crate::history::{self, History};
@@ -233,6 +235,9 @@ pub struct App {
     /// Streamed torrents; `view.torrents` holds only the ordinary ones.
     streams: Vec<TorrentStatus>,
     playing: HashSet<PathBuf>,
+    discord: Discord,
+    /// What the Discord status is about.
+    watching: Option<presence::Watching>,
     pack: Option<Pack>,
     /// Whether watched streams left over from last time were cleaned up.
     tidied: bool,
@@ -317,6 +322,8 @@ impl App {
             streams_dir,
             streams: Vec::new(),
             playing: HashSet::new(),
+            discord: Discord::new(),
+            watching: None,
             pack: None,
             tidied: false,
             settings_path,
@@ -664,6 +671,7 @@ impl App {
                 }
                 Event::PickedFolder(path) => self.draft.download_dir = path,
                 Event::Played(p) => {
+                    self.now_watching(&p);
                     let watched = |app: &Self| app.library.get(&p.path).is_some_and(|v| v.watched);
                     let before = watched(self);
                     self.library.set_progress(&p.path, p.position, p.duration, p.ended);
@@ -1491,6 +1499,14 @@ impl App {
             });
             ui.end_row();
 
+            ui.label("Discord");
+            ui.horizontal(|ui| {
+                let available = self.discord.is_available();
+                ui.add_enabled_ui(available, |ui| checkbox(ui, &mut d.discord, "Show what I'm watching on my profile"));
+                ui.weak(if available { "Others see the show, the episode and the time. Needs mpv" } else { "Not set up in this version" });
+            });
+            ui.end_row();
+
             ui.label("Names and posters");
             ui.horizontal(|ui| {
                 checkbox(ui, &mut d.anilist, "Get them from AniList");
@@ -1533,6 +1549,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events(ctx);
         self.check_follows(ctx);
+        self.update_presence();
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
@@ -1704,7 +1721,7 @@ pub(crate) mod tests {
 
         // Closed part-way: kept, but idle.
         let tx = app.tx.clone();
-        let played = |position| Event::Played(Progress { path: path.clone(), position, duration: 1000.0, ended: false });
+        let played = |position| Event::Played(Progress { path: path.clone(), position, duration: 1000.0, ended: false, now: player::Now::Playing });
         let closed = || Event::StreamClosed { path: path.clone(), problem: None };
         tx.send(played(400.0)).unwrap();
         tx.send(closed()).unwrap();
@@ -1728,7 +1745,7 @@ pub(crate) mod tests {
         std::fs::write(&second.path, "x").unwrap();
         std::fs::write(&path, "half watched").unwrap();
         let finish = |path: &Path| {
-            tx.send(Event::Played(Progress { path: path.into(), position: 950.0, duration: 1000.0, ended: false })).unwrap();
+            tx.send(Event::Played(Progress { path: path.into(), position: 950.0, duration: 1000.0, ended: false, now: player::Now::Playing })).unwrap();
             tx.send(Event::StreamClosed { path: path.into(), problem: None }).unwrap();
         };
         finish(&second.path);

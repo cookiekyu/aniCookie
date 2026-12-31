@@ -22,6 +22,8 @@ pub struct Settings {
     pub default_player: bool,
     /// Get proper names and posters from AniList.
     pub anilist: bool,
+    /// Show what you are watching on your Discord profile.
+    pub discord: bool,
     /// The `id` of one of the palettes.
     pub theme: String,
     /// The size of the window when the app opens, in pixels.
@@ -44,6 +46,7 @@ impl Default for Settings {
             port_forwarding: true,
             default_player: false,
             anilist: true,
+            discord: false,
             theme: "auto".into(),
             resolution: [1280, 720],
         }

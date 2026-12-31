@@ -390,7 +390,7 @@ mod tests {
     fn finish(app: &mut App, name: &str) {
         let path = app.settings.download_dir.join(name);
         app.library.add(vec![Finished { path: path.clone(), group: "Show".into(), size: 1 }]);
-        app.tx.send(Event::Played(Progress { path, position: 950.0, duration: 1000.0, ended: false })).unwrap();
+        app.tx.send(Event::Played(Progress { path, position: 950.0, duration: 1000.0, ended: false, now: player::Now::Playing })).unwrap();
     }
 
     fn wait(app: &mut App, ctx: &egui::Context, what: &str, done: impl Fn(&App) -> bool) {

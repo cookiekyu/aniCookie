@@ -17,6 +17,15 @@ pub struct Progress {
     pub duration: f64,
     /// Played to the end.
     pub ended: bool,
+    pub now: Now,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Now {
+    Playing,
+    Paused,
+    /// Ended, or the player was closed.
+    Closed,
 }
 
 pub struct Item {
@@ -76,7 +85,7 @@ fn connect(pipe: &str, child: &mut Child) -> Result<Option<File>> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(15) {
         if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(pipe) {
-            for (id, property) in ["path", "duration", "time-pos"].iter().enumerate() {
+            for (id, property) in ["path", "duration", "time-pos", "pause"].iter().enumerate() {
                 if writeln!(file, r#"{{"command":["observe_property",{},"{property}"]}}"#, id + 1).is_err() {
                     return Ok(None);
                 }
@@ -94,6 +103,7 @@ fn connect(pipe: &str, child: &mut Child) -> Result<Option<File>> {
 fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, report: &mut impl FnMut(Progress)) {
     let mut now: Option<Progress> = None;
     let mut last_report = Instant::now();
+    let mut state = Now::Playing;
     let mut reader = BufReader::new(connection);
     let mut line = Vec::new();
     loop {
@@ -106,7 +116,7 @@ fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, rep
         match message["event"].as_str() {
             Some("property-change") => match (message["name"].as_str(), &message["data"]) {
                 (Some("path"), Value::String(path)) => {
-                    now = Some(Progress { path: resolve(path), position: 0.0, duration: 0.0, ended: false });
+                    now = Some(Progress { path: resolve(path), position: 0.0, duration: 0.0, ended: false, now: state });
                 }
                 (Some("duration"), Value::Number(n)) => {
                     if let Some(p) = &mut now {
@@ -123,11 +133,23 @@ fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, rep
                         }
                     }
                 }
+                (Some("pause"), Value::Bool(paused)) => {
+                    let before = std::mem::replace(&mut state, if *paused { Now::Paused } else { Now::Playing });
+                    if let Some(p) = &mut now {
+                        p.now = state;
+                        // At 0 it may not have got to where it should start yet.
+                        if state != before && p.position > 0.0 {
+                            last_report = Instant::now();
+                            report(p.clone());
+                        }
+                    }
+                }
                 _ => {}
             },
             Some("end-file") => {
                 if let Some(mut p) = now.take() {
                     p.ended = message["reason"] == "eof";
+                    p.now = Now::Closed;
                     if message["reason"] != "error" {
                         report(p);
                     }
@@ -137,7 +159,8 @@ fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, rep
         }
     }
     // mpv closed before saying the file ended.
-    if let Some(p) = now {
+    if let Some(mut p) = now {
+        p.now = Now::Closed;
         report(p);
     }
 }
@@ -155,15 +178,19 @@ mod tests {
 {"event":"property-change","id":3,"name":"time-pos"}
 {"event":"property-change","id":1,"name":"path","data":"C:\\v\\b.mkv"}
 {"event":"property-change","id":2,"name":"duration","data":50}
+{"event":"property-change","id":4,"name":"pause","data":false}
+{"event":"property-change","id":4,"name":"pause","data":true}
 {"event":"property-change","id":3,"name":"time-pos","data":12.5}
+{"event":"property-change","id":4,"name":"pause","data":false}
 "#;
         let mut seen = Vec::new();
         follow(log.as_bytes(), |s| s.replace('/', "\\").into(), &mut |p| seen.push(p));
         assert_eq!(
             seen,
             [
-                Progress { path: r"C:\v\a.mkv".into(), position: 99.9, duration: 100.0, ended: true },
-                Progress { path: r"C:\v\b.mkv".into(), position: 12.5, duration: 50.0, ended: false },
+                Progress { path: r"C:\v\a.mkv".into(), position: 99.9, duration: 100.0, ended: true, now: Now::Closed },
+                Progress { path: r"C:\v\b.mkv".into(), position: 12.5, duration: 50.0, ended: false, now: Now::Playing },
+                Progress { path: r"C:\v\b.mkv".into(), position: 12.5, duration: 50.0, ended: false, now: Now::Closed },
             ]
         );
     }

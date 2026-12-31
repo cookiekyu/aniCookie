@@ -162,6 +162,16 @@ The last episode, or a film, sets the show to Completed.
   stored encrypted by Windows for your user and sent only to AniList. Remove the access
   under Apps in your AniList settings.
 
+### Discord status
+
+Tick **Show what I'm watching on my profile** under **Settings**, and your Discord profile
+shows the show, the episode, the time and the cover while a video plays. It is off until you do.
+
+- It needs mpv, and the Discord program running on the same PC. There is nothing to sign in to.
+- It never shows the name of the file or torrent. If AniList has no match, the show name is the
+  one read from the file name, and there is no cover.
+- The name on the profile is that of the Discord application whose ID is `APP_ID` in `src/discord.rs`.
+
 ## Good to know
 
 - Season, Episode and **Complete season** on the Search page go by how releases are
@@ -193,9 +203,11 @@ The last episode, or a film, sets the show to Completed.
 | `src/app/window.rs` | Moving, resizing and closing the window, which has no title bar |
 | `src/app/watch.rs` | The Watch page and the page of each show |
 | `src/app/past.rs` | The history on the Watch page |
+| `src/app/presence.rs` | What the Discord status says |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
+| `src/discord.rs` | Sends the status to the Discord program |
 | `src/moving.rs` | Takes over the data from the old name |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |

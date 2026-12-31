@@ -3,6 +3,7 @@
 mod account;
 mod anilist;
 mod app;
+mod discord;
 mod engine;
 mod follow;
 mod history;

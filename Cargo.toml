@@ -1,6 +1,6 @@
 [package]
 name = "anicookie"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -26,6 +26,7 @@ cxx-build = "1.0.206"
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu"] }
 sha1 = "0.10"
 tempfile = "3"
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
 
 [profile.release]
 lto = "thin"
