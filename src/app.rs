@@ -2,6 +2,8 @@ mod anime;
 mod following;
 mod past;
 mod presence;
+#[cfg(test)]
+mod preview;
 mod profile;
 mod sync;
 mod updates;

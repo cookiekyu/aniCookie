@@ -9,12 +9,9 @@ A Windows desktop app that searches nyaa.si and downloads with a built-in
 Only download what you have the right to. Other peers can see your IP address,
 as with any torrent client.
 
-![The Anime page, with what is airing now](docs/screenshots/anime.png)
+![Following a show that is airing, then searching for one and finding its releases on Nyaa](docs/previews/find.gif)
 
-| | |
-| --- | --- |
-| ![The page of a show, with its episodes](docs/screenshots/show.png) | ![New episodes of the shows you follow](docs/screenshots/following.png) |
-| ![Search results from Nyaa](docs/screenshots/search.png) | ![The themes in Settings](docs/screenshots/themes.png) |
+![The library, the page of a show with its episodes, and changing the theme](docs/previews/watch.gif)
 
 ## Run
 
@@ -230,6 +227,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/presence.rs` | What the Discord status says |
 | `src/app/updates.rs` | Offers new versions of the app |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
+| `src/app/preview.rs` | Records the GIFs in this file |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
 | `src/profile.rs` | Your profile and what you are watching, from AniList |
@@ -246,4 +244,5 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 ```powershell
 cargo test                  # includes a real transfer between two local peers
 cargo test -- --ignored     # uses nyaa.si, AniList, mpv and ffmpeg; saves pictures to target\screenshots
+cargo test preview -- --ignored   # records the GIFs above, into target\preview
 ```
