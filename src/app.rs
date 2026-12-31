@@ -1,4 +1,5 @@
 mod anime;
+mod following;
 mod past;
 mod sync;
 mod watch;
@@ -19,6 +20,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::account::{Account, Watched};
 use crate::anilist::{self, Show, Shows, Update};
 use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
+use crate::follow::{Follows, QUALITIES, quality_text};
 use crate::history::{self, History};
 use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
 use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
@@ -56,6 +58,9 @@ enum Event {
     Found { request: u64, query: String, page: String, result: Result<Found> },
     /// `search` is empty for the shows that are on now.
     Anime { search: String, page: u32, result: Result<(Vec<Show>, bool)> },
+    Checked(following::Checked),
+    /// For the window where you choose how to follow a show.
+    ReleasesOf { request: u64, result: Result<Vec<Release>> },
     Fetched { hash: String, title: String, paused: bool, save_path: PathBuf, result: Result<Vec<u8>> },
     PickedTorrents(Vec<PathBuf>),
     PickedFolder(PathBuf),
@@ -136,18 +141,27 @@ enum Choice {
     ChooseFiles,
 }
 
-/// Season and episode as typed; empty means any.
+/// Season, episode and group as typed; empty means any.
 #[derive(Default)]
 struct WantedFields {
     season: String,
     episode: String,
     complete: bool,
+    group: String,
+    /// 0 for any.
+    quality: u32,
 }
 
 impl WantedFields {
     fn read(&self) -> Wanted {
         let episode = self.episode.parse().ok().filter(|_| !self.complete);
-        Wanted { season: self.season.parse().ok(), episode, complete: self.complete }
+        Wanted {
+            season: self.season.parse().ok(),
+            episode,
+            complete: self.complete,
+            group: self.group.trim().to_owned(),
+            quality: self.quality,
+        }
     }
 }
 
@@ -178,6 +192,8 @@ pub struct App {
     /// Where the website shows the results.
     results_page: String,
     anime: anime::Anime,
+    follows: Follows,
+    following: following::Following,
     sort: (SortBy, bool),
     /// Info hashes whose torrent file is being fetched.
     fetching: HashSet<String>,
@@ -240,7 +256,8 @@ impl App {
         let (mut library, library_problem) = Library::load(dir.join("library.json"));
         let (account, account_problem) = Account::load(dir.join("account.json"));
         let (history, history_problem) = History::load(dir.join("history.json"), library.watched());
-        let problem = problem.or(library_problem).or(account_problem).or(history_problem);
+        let (follows, follows_problem) = Follows::load(dir.join("follows.json"));
+        let problem = problem.or(library_problem).or(account_problem).or(history_problem).or(follows_problem);
         let streams_dir = dir.join("streaming");
         let engine = EngineHandle::start(&dir.join("torrents"), &streams_dir, settings.engine_config())?;
         let server = Server::start(engine.commands())?;
@@ -270,6 +287,8 @@ impl App {
             results: None,
             results_page: String::new(),
             anime: Default::default(),
+            follows,
+            following: Default::default(),
             sort: (SortBy::Date, true),
             fetching: HashSet::new(),
             magnet: String::new(),
@@ -613,10 +632,13 @@ impl App {
                 }
                 Event::Found { .. } => {}
                 Event::Anime { search, page, result } => self.anime_arrived(&search, page, result),
+                Event::Checked(checked) => self.follows_checked(ctx, checked),
+                Event::ReleasesOf { request, result } => self.releases_arrived(request, result),
                 Event::Fetched { hash, title, paused, save_path, result } => {
                     self.fetching.remove(&hash);
                     match result {
                         Ok(data) => {
+                            self.took(&hash);
                             self.engine.send(Command::AddFile { data, save_path, paused });
                             if paused {
                                 self.tab = Tab::Downloads;
@@ -654,7 +676,10 @@ impl App {
                 Event::StreamReady { hash, title, result } => {
                     self.fetching.remove(&hash);
                     match result {
-                        Ok((data, info)) => self.stream_ready(ctx, data, info),
+                        Ok((data, info)) => {
+                            self.took(&hash);
+                            self.stream_ready(ctx, data, info);
+                        }
                         Err(e) => self.error(format!("Could not get {title}: {e:#}")),
                     }
                 }
@@ -932,6 +957,8 @@ impl App {
         ui.horizontal_centered(|ui| {
             let count = self.view.torrents.len();
             let downloads = if count == 0 { "Downloads".into() } else { format!("Downloads ({count})") };
+            let waiting = self.follows.waiting();
+            let anime = if waiting == 0 { "Anime".into() } else { format!("Anime ({waiting})") };
             let unsure = self.unsure();
             let settings = if unsure == 0 { "Settings".into() } else { format!("Settings ({unsure})") };
             let c = colors(ui);
@@ -941,7 +968,7 @@ impl App {
             ui.add(egui::Label::new(theme::bold("Cookie", 19.0).color(c.nav_active)).selectable(false));
             ui.add_space(30.0);
             for (tab, name) in [
-                (Tab::Anime, "Anime"),
+                (Tab::Anime, anime.as_str()),
                 (Tab::Search, "Search"),
                 (Tab::Watch, "Watch"),
                 (Tab::Downloads, downloads.as_str()),
@@ -1034,6 +1061,26 @@ impl App {
                 ui.add_space(12.0);
             }
             checkbox(ui, &mut w.complete, "Complete season").on_hover_text("Only torrents with all episodes of a season");
+            ui.add_space(12.0);
+
+            let label = ui.label(theme::bold("Group", 14.0));
+            let field = ui.add(theme::field(&mut w.group).hint_text("Any").desired_width(140.0)).labelled_by(label.id);
+            go |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(12.0);
+
+            let label = ui.label(theme::bold("Quality", 14.0));
+            let mut at = QUALITIES.iter().position(|q| *q == w.quality).unwrap_or(0);
+            theme::soft(ui, egui::Id::unique("search quality menu"), |ui, _| {
+                let menu = egui::ComboBox::from_id_salt("search quality").width(120.0).selected_text(quality_text(w.quality));
+                menu.show_ui(ui, |ui| {
+                    for (i, q) in QUALITIES.iter().enumerate() {
+                        theme::choice(ui, &mut at, i, &quality_text(*q));
+                    }
+                })
+                .response
+            })
+            .labelled_by(label.id);
+            w.quality = QUALITIES[at];
         });
         if go {
             self.search(ui.ctx());
@@ -1051,6 +1098,8 @@ impl App {
                 "Nothing found. Try fewer words, another category or no filter.".to_owned()
             } else if wanted.episode.is_some() {
                 format!("Nothing found for {}. Older shows are often only shared as a complete season.", wanted.text())
+            } else if !wanted.complete {
+                format!("Nothing found for {}. Try any group or quality.", wanted.text())
             } else {
                 format!("Nothing found for {}. A season that is still airing is not complete yet.", wanted.text())
             });
@@ -1480,13 +1529,19 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Also runs while the window is minimised.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_events(ctx);
+        self.check_follows(ctx);
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         if let Some(place) = window::Place::of(frame)
             && self.place.replace(place).is_none()
         {
             self.resize_window(ui.ctx());
         }
-        self.handle_events(&ui.ctx().clone());
         self.refresh_shelf(ui.ctx());
         self.send_watched(ui.ctx());
         let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin { left: 28, ..Default::default() });
@@ -1509,9 +1564,9 @@ impl eframe::App for App {
         self.remove_dialog(ui.ctx());
         self.pick_dialog(ui.ctx());
         self.fix_dialog(ui.ctx());
+        self.follow_dialog(ui.ctx());
         self.clear_dialog(ui.ctx());
         window::edges(ui); // last, to be on top of what reaches the edges
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
 
@@ -1759,7 +1814,7 @@ pub(crate) mod tests {
             let app = h.state_mut();
             app.tab = Tab::Search;
             app.query = "Sousou no Frieren".into();
-            app.wanted = WantedFields { season: season.into(), episode: episode.into(), complete };
+            app.wanted = WantedFields { season: season.into(), episode: episode.into(), complete, ..Default::default() };
             app.results = None;
             let ctx = h.ctx.clone();
             h.state_mut().search(&ctx);

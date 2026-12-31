@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use quick_xml::Reader;
 use quick_xml::escape::unescape;
 use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
 
 const SITE: &str = "https://nyaa.si/";
 const MIN_GAP: Duration = Duration::from_millis(1000);
@@ -54,7 +55,8 @@ pub fn page_url(query: &str, category: &str, filter: &str) -> String {
     format!("{SITE}?f={filter}&c={category}&q={text}")
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Release {
     pub title: String,
     pub torrent_url: String,
@@ -69,6 +71,18 @@ pub struct Release {
     pub leechers: u32,
     pub trusted: bool,
     pub remake: bool,
+}
+
+impl Release {
+    /// `date` in seconds since 1970; 0 if it is unreadable.
+    pub fn time(&self) -> u64 {
+        let numbers: Vec<u64> = self.date.split(['-', ' ', ':']).filter_map(|n| n.parse().ok()).collect();
+        let [year, month @ 1..=12, day, hour, minute] = numbers[..] else { return 0 };
+        // Counted from March, so the leap day comes last.
+        let (y, m) = if month > 2 { (year, month - 3) } else { (year.saturating_sub(1), month + 9) };
+        let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day;
+        days.saturating_sub(719_469) * 86400 + hour * 3600 + minute * 60
+    }
 }
 
 pub struct Client {
@@ -247,6 +261,15 @@ mod tests {
                 remake: false,
             }]
         );
+    }
+
+    #[test]
+    fn dates_become_seconds() {
+        let at = |date: &str| Release { date: date.into(), ..Default::default() }.time();
+        assert_eq!(at("1970-01-01 00:01"), 60);
+        assert_eq!(at("2024-02-29 12:30"), 1_709_209_800);
+        assert_eq!(at("2026-01-01 00:00"), 1_767_225_600);
+        assert_eq!(at("soon"), 0);
     }
 
     #[test]

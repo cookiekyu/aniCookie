@@ -194,7 +194,7 @@ fn score(show: &Show, names: &[String], guess: &Guess) -> f64 {
 }
 
 /// Share of letter pairs two names have in common, from 0 to 1.
-fn similarity(a: &str, b: &str) -> f64 {
+pub fn similarity(a: &str, b: &str) -> f64 {
     if a == b {
         return if a.is_empty() { 0.0 } else { 1.0 };
     }

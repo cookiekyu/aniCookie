@@ -26,6 +26,22 @@ box to find any other show there. Click a cover to find the
 show on Nyaa. That opens the Search page, where **Open on nyaa.si** shows the same
 results in your browser.
 
+### Following shows
+
+Press **Follow** under a show. Choose a release group and quality, and whether new
+episodes only show up as new or download by themselves. The window shows the newest
+release that fits, so you can see that the choices work. If nothing fits, use the name
+or season that the releases use.
+
+The app looks on Nyaa when it starts and every half hour while it is open, also when
+minimised. It looks at English-translated releases. **Following** on the Anime page
+lists your shows with what is new, and the taskbar button lights up when something is
+found. Episodes that came out while the app was closed are found the next time it runs.
+Episodes that were out before you followed the show are left alone.
+
+**Find on Nyaa** for a show you follow opens the Search page with its group and quality
+filled in. Clear them there to see everything, or use them for any other search.
+
 ## The window
 
 There is no title bar. Drag the window by the top bar, double-click it to fill the

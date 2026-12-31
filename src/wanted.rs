@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::follow::{is_made_by, quality_text};
 use crate::titles::{BRACKET_EPISODE, DASH_EPISODE, PLAIN_EPISODE, SEASON, SEASON_EPISODE, WORD_EPISODE, parse};
 
 macro_rules! regex {
@@ -87,12 +88,22 @@ fn contents(name: &str) -> Contents {
     Contents { seasons, maybe, episodes, complete }
 }
 
+/// The episode, if a release holds exactly one.
+pub fn single(name: &str) -> Option<u32> {
+    let c = contents(name);
+    c.episodes.filter(|(a, b)| a == b && !c.complete).map(|(a, _)| a)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
     pub season: Option<u32>,
     pub episode: Option<u32>,
     /// Only torrents with a whole season; `episode` then does not count.
     pub complete: bool,
+    /// Empty for any.
+    pub group: String,
+    /// 0 for any.
+    pub quality: u32,
 }
 
 impl Wanted {
@@ -109,6 +120,12 @@ impl Wanted {
         } else {
             parts.extend(self.episode.map(|e| format!("episode {e}")));
         }
+        if !self.group.is_empty() {
+            parts.push(self.group.clone());
+        }
+        if self.quality != 0 {
+            parts.push(quality_text(self.quality));
+        }
         parts.join(", ")
     }
 
@@ -116,7 +133,21 @@ impl Wanted {
     /// so they have to name it; `fits` then removes what does not belong.
     /// Quotes are no use here: Nyaa then demands that phrase, even as one of several choices.
     pub fn queries(&self, title: &str) -> Vec<String> {
-        if self.is_any() {
+        let mut all = self.episode_queries(title);
+        if !self.group.is_empty() {
+            all.iter_mut().for_each(|q| *q = format!("{q} {}", self.group).trim().to_owned());
+        }
+        // Some names give the size as 1920x1080, so also search without it.
+        let height = match self.quality {
+            0 => return all,
+            2160 => "(2160p|4K)".into(),
+            q => format!("{q}p"),
+        };
+        all.into_iter().flat_map(|q| [format!("{q} {height}").trim().to_owned(), q]).collect()
+    }
+
+    fn episode_queries(&self, title: &str) -> Vec<String> {
+        if self.season.is_none() && self.episode.is_none() && !self.complete {
             return vec![title.to_owned()];
         }
         let title = if title.contains('|') { format!("({title})") } else { title.to_owned() };
@@ -167,13 +198,26 @@ impl Wanted {
                 None => !c.complete && e >= 10 && !in_title(e) && name.split_whitespace().any(|w| w.parse() == Ok(e)),
             })
         };
-        season && what
+        season && what && is_made_by(name, &self.group, self.quality)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_and_quality() {
+        let w = Wanted { group: "erai raws".into(), quality: 1080, ..Default::default() };
+        assert_eq!(w.queries("Show"), ["Show erai raws 1080p", "Show erai raws"]);
+        assert_eq!(w.text(), "erai raws, 1080p");
+        assert!(w.fits("[Erai-raws] Show - 05 [1080p CR WEBRip]", "Show"));
+        assert!(!w.fits("[Erai-raws] Show - 05 [720p CR WEBRip]", "Show"));
+        assert!(!w.fits("[SubsPlease] Show - 05 (1080p)", "Show"));
+        let w = Wanted { quality: 1080, ..Default::default() };
+        assert!(w.fits("[shincaps] Show - 05 (AT-X 1440x1080 MPEG2 AAC).ts", "Show"));
+        assert_eq!(Wanted::default().queries("a|b"), ["a|b"]);
+    }
 
     #[test]
     fn reads_real_names() {
@@ -215,7 +259,7 @@ mod tests {
 
     #[test]
     fn keeps_only_what_is_wanted() {
-        let want = |season, episode, complete| Wanted { season, episode, complete };
+        let want = |season, episode, complete| Wanted { season, episode, complete, ..Default::default() };
         let fits = |w: Wanted, name: &str| w.fits(name, "Kaiju No 8");
         assert!(fits(want(Some(1), Some(5), false), "[A] Kaiju No. 8 - 05 [1080p].mkv"), "unmarked is the first season");
         assert!(!fits(want(Some(2), Some(5), false), "[A] Kaiju No. 8 - 05 [1080p].mkv"));
@@ -232,7 +276,7 @@ mod tests {
     #[test]
     fn asks_nyaa_for_it() {
         assert_eq!(Wanted::default().queries("a|b"), ["a|b"]);
-        let one = Wanted { season: Some(2), episode: Some(5), complete: false };
+        let one = Wanted { season: Some(2), episode: Some(5), complete: false, ..Default::default() };
         assert_eq!(one.queries("Frieren"), ["Frieren (05|05v2|E05|EP05|S02E05)"]);
         assert_eq!(one.queries("a|b"), ["(a|b) (05|05v2|E05|EP05|S02E05)"]);
         assert_eq!(Wanted { complete: true, ..one }.queries("Frieren")[2], "Frieren (S02|S2|(Season 2)|(Season 02)|(2nd Season)) -S02E");

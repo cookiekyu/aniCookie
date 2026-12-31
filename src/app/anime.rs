@@ -89,6 +89,11 @@ impl App {
     }
 
     pub(super) fn anime_tab(&mut self, ui: &mut Ui) {
+        ui.add_space(28.0);
+        column(ui, |ui| self.follow_switch(ui));
+        if self.following.open {
+            return self.following_page(ui);
+        }
         let ctx = ui.ctx().clone();
         let airing = &self.anime.airing;
         let old = airing.read.is_none_or(|t| t.elapsed() > STALE);
@@ -97,11 +102,11 @@ impl App {
         if self.anime.found.is_none() && old && wanted && !airing.loading && airing.problem.is_none() {
             self.load_anime(&ctx, String::new(), 1);
         }
-        ui.add_space(28.0);
+        ui.add_space(14.0);
         column(ui, |ui| self.anime_search_bar(ui));
         ui.add_space(12.0);
 
-        let (mut find, mut load) = (None, None);
+        let (mut find, mut follow, mut load) = (None, None, None);
         let mut visible = Vec::new();
         let list = self.anime.list();
         // Each list keeps its own place.
@@ -144,6 +149,9 @@ impl App {
                             if ui.is_rect_visible(egui::Rect::from_min_max(top, ui.cursor().right_top())) {
                                 visible.push(show.clone());
                             }
+                            if self.follow_button(ui, show, width) {
+                                follow = Some(show.clone());
+                            }
                         });
                     });
                 });
@@ -179,6 +187,9 @@ impl App {
         if let Some(page) = load {
             self.load_anime(&ctx, search, page);
         }
+        if let Some(show) = follow {
+            self.follow_show(&ctx, &show);
+        }
         if let Some(show) = find {
             self.find_on_nyaa(&ctx, &show);
         }
@@ -210,13 +221,17 @@ impl App {
         // Most releases use the Japanese name in Latin letters.
         let mut names = vec![titles::search_text(&show.romaji)];
         names.extend(show.english.as_deref().map(titles::search_text));
+        self.wanted = Default::default();
+        if let Some(follow) = self.follows.get(show.id) {
+            names = follow.names();
+            (self.wanted.group, self.wanted.quality) = (follow.group.clone(), follow.quality);
+        }
         names.retain(|n| !n.is_empty());
         names.dedup();
         let Some(first) = names.first() else { return };
         self.query = first.clone();
         self.category = CATEGORIES.iter().position(|(id, _)| *id == "1_0").unwrap_or(0);
         self.filter = 0;
-        self.wanted = Default::default();
         self.results = None;
         self.tab = Tab::Search;
         self.search_for(ctx, names);
@@ -231,7 +246,7 @@ fn note(show: &Show) -> String {
     }
 }
 
-fn until(seconds: u64) -> String {
+pub(super) fn until(seconds: u64) -> String {
     let (number, unit) = match seconds {
         0 => return "is out".into(),
         1..3600 => (seconds.div_ceil(60), "minute"),
