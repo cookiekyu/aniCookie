@@ -120,6 +120,7 @@ impl App {
             }
         };
         self.sync.problem = None;
+        self.profile.outdated();
         self.account.waiting.retain(|w| w != item);
         self.save_account();
         if let Some(text) = text {
@@ -130,7 +131,8 @@ impl App {
         }
     }
 
-    fn sign_in_ended(&mut self) {
+    pub(super) fn sign_in_ended(&mut self) {
+        self.profile = Default::default();
         if let Err(e) = self.account.expire() {
             return self.error(format!("{e:#}"));
         }
@@ -155,6 +157,7 @@ impl App {
         self.sync.signing_in = false;
         let result = result.and_then(|(name, token)| {
             self.account.sign_in(name.clone(), token)?;
+            self.profile = Default::default();
             Ok(name)
         });
         match result {
@@ -250,6 +253,7 @@ impl App {
         if sign_out {
             self.sync.last = None;
             self.sync.problem = None;
+            self.profile = Default::default();
             match self.account.sign_out() {
                 Ok(()) => self.info("Signed out of AniList. Your list there stays as it is."),
                 Err(e) => self.error(format!("{e:#}")),
@@ -306,25 +310,28 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::Mutex;
 
-    const CODE: &str = "a-code-that-is-long-enough";
+    pub(in crate::app) const CODE: &str = "a-code-that-is-long-enough";
 
     /// What the stand-in for AniList was asked to change, and the list it keeps.
     #[derive(Default)]
-    struct List {
+    pub(in crate::app) struct List {
         changes: Vec<String>,
         entry: serde_json::Value,
-        ended: bool,
+        pub(in crate::app) ended: bool,
+        /// What it says about your profile and your list.
+        pub(in crate::app) viewer: serde_json::Value,
+        pub(in crate::app) watching: serde_json::Value,
     }
 
     /// Answers like AniList, for one show with 12 episodes.
-    fn stand_in() -> (String, Arc<Mutex<List>>) {
+    pub(in crate::app) fn stand_in() -> (String, Arc<Mutex<List>>) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", server.local_addr().unwrap());
         let list = Arc::new(Mutex::new(List::default()));
@@ -352,6 +359,10 @@ mod tests {
                 let mut list = shared.lock().unwrap();
                 let (status, answer) = if !allowed || list.ended {
                     ("400 Bad Request", serde_json::json!({ "data": null, "errors": [{ "message": "Invalid token", "status": 400 }] }))
+                } else if query.contains("statistics") {
+                    ("200 OK", serde_json::json!({ "data": { "Viewer": list.viewer } }))
+                } else if query.contains("MediaListCollection") {
+                    ("200 OK", serde_json::json!({ "data": { "MediaListCollection": { "lists": [{ "entries": list.watching }] } } }))
                 } else if query.contains("Viewer") {
                     ("200 OK", serde_json::json!({ "data": { "Viewer": { "name": "Tester" } } }))
                 } else if query.starts_with("mutation") {
@@ -375,7 +386,7 @@ mod tests {
         (address, list)
     }
 
-    fn app(ctx: &egui::Context, dir: &Path, port: u16, api: &str) -> App {
+    pub(in crate::app) fn app(ctx: &egui::Context, dir: &Path, port: u16, api: &str) -> App {
         // Without lookups, so nothing asks the real AniList.
         let settings = Settings { download_dir: dir.join("files"), port_forwarding: false, anilist: false, port, ..Default::default() };
         settings.save(&dir.join("settings.json")).unwrap();
@@ -456,7 +467,7 @@ mod tests {
         assert_eq!(changes().len(), 2);
     }
 
-    fn until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+    pub(in crate::app) fn until(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
         for _ in 0..200 {
             h.step();
             if done(h.state()) {

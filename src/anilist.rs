@@ -25,7 +25,7 @@ const RETRY_MISSING: u64 = 3 * 24 * 60 * 60;
 /// Facts about a show that is still running change, so ask again after a while.
 const STALE: u64 = 7 * 24 * 60 * 60;
 
-const FIELDS: &str = "id title{romaji english native} synonyms format status description(asHtml:false) episodes season \
+pub(crate) const FIELDS: &str = "id title{romaji english native} synonyms format status description(asHtml:false) episodes season \
     seasonYear averageScore genres popularity siteUrl bannerImage coverImage{large color} \
     nextAiringEpisode{episode airingAt}";
 
@@ -122,7 +122,7 @@ impl Show {
         self.updated == 0 || (self.status != "FINISHED" && now() > self.updated + STALE)
     }
 
-    fn from_json(v: &Value) -> Option<Self> {
+    pub(crate) fn from_json(v: &Value) -> Option<Self> {
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let number = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
         let title = &v["title"];
@@ -342,7 +342,7 @@ impl Client {
         self.send_as(None, query, variables)
     }
 
-    fn send_as(&self, token: Option<&str>, query: &str, variables: Value) -> Result<String> {
+    pub(crate) fn send_as(&self, token: Option<&str>, query: &str, variables: Value) -> Result<String> {
         {
             let mut last = self.last.lock().unwrap();
             if let Some(wait) = last.and_then(|t| MIN_GAP.checked_sub(t.elapsed())) {

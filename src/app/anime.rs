@@ -218,23 +218,40 @@ impl App {
 
     /// Searches Nyaa for a show and opens the Search page.
     pub(super) fn find_on_nyaa(&mut self, ctx: &egui::Context, show: &Show) {
+        self.find_episode(ctx, show, None);
+    }
+
+    /// The same for one episode, or for all of them if it is `None`.
+    pub(super) fn find_episode(&mut self, ctx: &egui::Context, show: &Show, episode: Option<u32>) {
+        if let Some(names) = self.fill_in_search(show, episode) {
+            self.search_for(ctx, names);
+        }
+    }
+
+    /// Returns the names to try.
+    pub(super) fn fill_in_search(&mut self, show: &Show, episode: Option<u32>) -> Option<Vec<String>> {
         // Most releases use the Japanese name in Latin letters.
         let mut names = vec![titles::search_text(&show.romaji)];
         names.extend(show.english.as_deref().map(titles::search_text));
         self.wanted = Default::default();
+        let mut season = [Some(&show.romaji), show.english.as_ref()].into_iter().flatten().find_map(|n| titles::split_season(n).1);
         if let Some(follow) = self.follows.get(show.id) {
             names = follow.names();
             (self.wanted.group, self.wanted.quality) = (follow.group.clone(), follow.quality);
+            season = follow.season;
+        }
+        if let Some(episode) = episode {
+            self.wanted.episode = episode.to_string();
+            self.wanted.season = season.map(|s| s.to_string()).unwrap_or_default();
         }
         names.retain(|n| !n.is_empty());
         names.dedup();
-        let Some(first) = names.first() else { return };
-        self.query = first.clone();
+        self.query = names.first()?.clone();
         self.category = CATEGORIES.iter().position(|(id, _)| *id == "1_0").unwrap_or(0);
         self.filter = 0;
         self.results = None;
         self.tab = Tab::Search;
-        self.search_for(ctx, names);
+        Some(names)
     }
 }
 

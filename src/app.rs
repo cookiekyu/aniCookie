@@ -2,6 +2,7 @@ mod anime;
 mod following;
 mod past;
 mod presence;
+mod profile;
 mod sync;
 mod updates;
 mod watch;
@@ -28,6 +29,7 @@ use crate::history::{self, History};
 use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
 use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
 use crate::player::{self, Item, Progress};
+use crate::profile::Profile;
 use crate::settings::Settings;
 use crate::stream::Server;
 use crate::theme::{self, Button, button, checkbox, colors, column, panel, section};
@@ -43,6 +45,7 @@ enum Tab {
     Search,
     Downloads,
     Watch,
+    Profile,
     Settings,
 }
 
@@ -78,6 +81,7 @@ enum Event {
     FixFound { text: String, result: Result<Vec<Show>> },
     /// The name of the account and its code.
     SignedIn(Result<(String, String)>),
+    Profile { token: String, result: Result<Box<Profile>> },
     Sent { item: Watched, title: String, result: Result<Update> },
 }
 
@@ -106,6 +110,9 @@ struct Shelf {
 enum Art {
     Cover,
     Banner,
+    /// These two are of an account, not of a show.
+    Avatar,
+    ProfileBanner,
 }
 
 enum Picture {
@@ -220,6 +227,7 @@ pub struct App {
 
     account: Account,
     sync: sync::Sync,
+    profile: profile::Page,
     anilist: Arc<anilist::Client>,
     shows: Shows,
     /// One lookup at a time; AniList limits requests.
@@ -312,6 +320,7 @@ impl App {
             clearing: false,
             account,
             sync: Default::default(),
+            profile: Default::default(),
             anilist: Arc::new(anilist::Client::new()),
             shows: Shows::load(dir.join("shows.json")),
             looking_up: false,
@@ -723,6 +732,7 @@ impl App {
                     self.art.insert(of, texture.map_or(Picture::Missing, Picture::Ready));
                 }
                 Event::SignedIn(result) => self.signed_in(result),
+                Event::Profile { token, result } => self.profile_arrived(&token, result),
                 Event::Sent { item, title, result } => self.sent(&item, &title, result),
                 Event::FixFound { text, result } => {
                     if let Some(fix) = self.fix.as_mut().filter(|f| f.text == text) {
@@ -856,13 +866,19 @@ impl App {
     fn load_art(&mut self, ctx: &egui::Context, show: &Show, art: Art) {
         let of = (show.id, art);
         let (url, name) = match art {
-            Art::Cover => (show.poster.clone(), show.id.to_string()),
-            Art::Banner => (show.banner.clone(), format!("{}-banner", show.id)),
+            Art::Cover => (&show.poster, show.id.to_string()),
+            _ => (&show.banner, format!("{}-banner", show.id)),
         };
+        self.load_picture(ctx, of, url, name);
+    }
+
+    /// The same for any picture; `name` is that of the file it is kept in.
+    fn load_picture(&mut self, ctx: &egui::Context, of: (i64, Art), url: &str, name: String) {
         if url.is_empty() || self.art.contains_key(&of) {
             return;
         }
         self.art.insert(of, Picture::Loading);
+        let url = url.to_owned();
         let (client, file, textures) = (self.anilist.clone(), self.posters_dir.join(&name), ctx.clone());
         self.spawn(ctx, move || {
             let image = client.picture(&url, &file).ok();
@@ -985,6 +1001,7 @@ impl App {
                 (Tab::Search, "Search"),
                 (Tab::Watch, "Watch"),
                 (Tab::Downloads, downloads.as_str()),
+                (Tab::Profile, "Profile"),
                 (Tab::Settings, settings.as_str()),
             ] {
                 if theme::nav_link(ui, name, self.tab == tab).clicked() {
@@ -1578,6 +1595,9 @@ impl eframe::App for App {
             }
             if self.tab == Tab::Anime {
                 return self.anime_tab(ui);
+            }
+            if self.tab == Tab::Profile {
+                return self.profile_tab(ui);
             }
             ui.add_space(28.0);
             column(ui, |ui| match self.tab {

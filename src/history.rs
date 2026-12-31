@@ -123,6 +123,17 @@ fn local(at: u64) -> SYSTEMTIME {
     local
 }
 
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+];
+
+/// For example `March 2021`.
+pub fn month(at: u64) -> String {
+    let date = local(at);
+    let name = MONTHS.get(usize::from(date.wMonth.saturating_sub(1))).copied().unwrap_or_default();
+    format!("{name} {}", date.wYear)
+}
+
 /// For example `21:05`.
 pub fn time(at: u64) -> String {
     let t = local(at);
@@ -132,9 +143,6 @@ pub fn time(at: u64) -> String {
 /// For example `Yesterday` or `Monday 28 December 2026`.
 pub fn day(at: u64, now: u64) -> String {
     const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    const MONTHS: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
-    ];
     if at == 0 {
         return "Earlier".into();
     }
@@ -204,6 +212,7 @@ mod tests {
         const DAY: u64 = 24 * 60 * 60;
         let now = now();
         assert_eq!((day(now, now), day(now - DAY, now), day(0, now)), ("Today".into(), "Yesterday".into(), "Earlier".into()));
+        assert_eq!(month(1_655_294_400), "June 2022");
         // Noon in Greenwich on 15 June 2022; the day can differ far east of it.
         let old = day(1_655_294_400, now);
         assert!(["Wednesday 15 June 2022", "Thursday 16 June 2022"].contains(&old.as_str()), "{old}");

@@ -175,6 +175,14 @@ The last episode, or a film, sets the show to Completed.
   stored encrypted by Windows for your user and sent only to AniList. Remove the access
   under Apps in your AniList settings.
 
+### Your profile
+
+Once you are signed in, **Profile** shows your AniList profile: your numbers, your list, the
+last 6 months of activity, your favourites and what you are watching. **Find next on Nyaa**
+under a show searches for the episode after the last one on your list. The page only reads
+from AniList. It asks again after 15 minutes, when an episode you finish updates your list, or when you
+press **Refresh**.
+
 ### Discord status
 
 Tick **Show what I'm watching on my profile** under **Settings**, and your Discord profile
@@ -216,12 +224,14 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/anime.rs` | The Anime page |
 | `src/app/window.rs` | Moving, resizing and closing the window, which has no title bar |
 | `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/app/profile.rs` | The Profile page |
 | `src/app/past.rs` | The history on the Watch page |
 | `src/app/presence.rs` | What the Discord status says |
 | `src/app/updates.rs` | Offers new versions of the app |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
+| `src/profile.rs` | Your profile and what you are watching, from AniList |
 | `src/discord.rs` | Sends the status to the Discord program |
 | `src/update.rs` | Finds, checks and installs new versions |
 | `src/moving.rs` | Takes over the data from the old name |

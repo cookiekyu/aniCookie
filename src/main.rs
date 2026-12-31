@@ -12,6 +12,7 @@ mod moving;
 mod nyaa;
 mod palettes;
 mod player;
+mod profile;
 mod settings;
 mod stream;
 mod theme;
