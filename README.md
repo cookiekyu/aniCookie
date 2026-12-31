@@ -132,6 +132,22 @@ its file is still there, or look the show up on Nyaa. Unticking **Watched** soon
 after ticking it takes the episode off the list again. What you had watched before
 this list existed is under Earlier, as far as the files are still in the library.
 
+### Storage
+
+**Storage** under **Settings** shows what unfinished streams and downloaded videos take, and how
+much is free on the drive.
+
+- **Clear unfinished streams** deletes every stream that is not playing. You lose your place in them.
+- **Delete watched downloads** permanently deletes the videos you have watched, which also stops
+  seeding them. The rest of their torrents stays, unless only things such as subtitles are left.
+  They still count as watched.
+- **Delete streams I have not played for** some days does it by itself. It is off until you tick
+  it and press **Save**. For streams you already had, the days count from the first start
+  of the new version.
+
+Both buttons list what goes and ask first. The app also asks before a download or stream that does
+not fit on the drive. It cannot tell for magnet links, because their size is not known beforehand.
+
 ### Names and posters
 
 The Watch page takes proper names, posters, banners and descriptions from
@@ -234,6 +250,8 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/discord.rs` | Sends the status to the Discord program |
 | `src/update.rs` | Finds, checks and installs new versions |
 | `src/moving.rs` | Takes over the data from the old name |
+| `src/app/storage.rs` | The Storage settings, and the question when a drive is full |
+| `src/storage.rs` | Measures files and free space |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |
 | `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |

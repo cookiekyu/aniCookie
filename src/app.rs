@@ -5,6 +5,7 @@ mod presence;
 #[cfg(test)]
 mod preview;
 mod profile;
+mod storage;
 mod sync;
 mod updates;
 mod watch;
@@ -76,6 +77,7 @@ enum Event {
     PlayFailed(String),
     Update(updates::News),
     StreamReady { hash: String, title: String, result: Result<(Vec<u8>, TorrentInfo)> },
+    Measured(storage::Usage),
     StreamClosed { path: PathBuf, problem: Option<String> },
     LookedUp { key: String, result: Result<Option<Show>> },
     Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
@@ -251,6 +253,7 @@ pub struct App {
     /// What the Discord status is about.
     watching: Option<presence::Watching>,
     updates: updates::Updates,
+    storage: storage::Storage,
     pack: Option<Pack>,
     /// Whether watched streams left over from last time were cleaned up.
     tidied: bool,
@@ -285,6 +288,9 @@ impl App {
             if !folder_exists {
                 library.remove(&v.path);
             }
+        }
+        if library.date_streams() {
+            library.save()?;
         }
         let (tx, rx) = channel();
         Ok(Self {
@@ -339,6 +345,7 @@ impl App {
             discord: Discord::new(),
             watching: None,
             updates: updates::Updates::new(),
+            storage: Default::default(),
             pack: None,
             tidied: false,
             settings_path,
@@ -478,7 +485,9 @@ impl App {
         if self.library.get(&video.path).is_none() {
             self.library.add_stream(Finished { path: video.path.clone(), group: video.group, size: video.size }, source);
         }
-        self.play_stream(ctx, &video.path);
+        let need = video.size.saturating_sub(crate::storage::on_disk(&video.path));
+        let name = video.path.file_name().unwrap_or_default().to_string_lossy();
+        self.if_it_fits(ctx, &name, &self.streams_dir.clone(), need, storage::Then::Play(video.path.clone()));
     }
 
     /// Every video of a streamed torrent, whether or not it was started.
@@ -525,8 +534,13 @@ impl App {
     fn stream_from_pack(&mut self, ctx: &egui::Context, index: i32) {
         let Some(pack) = self.pack.take() else { return };
         let Some(file) = pack.videos.iter().find(|f| f.index == index) else { return };
-        let path = self.begin_stream(&pack.id, &pack.name, pack.data, file);
-        self.play_stream(ctx, &path);
+        let file = file.clone();
+        self.start_stream(ctx, pack.id, pack.name, pack.data, file);
+    }
+
+    fn start_stream(&mut self, ctx: &egui::Context, id: String, name: String, data: Vec<u8>, file: FileEntry) {
+        let (title, need) = (file_name(&file.path).to_owned(), file.size as u64);
+        self.if_it_fits(ctx, &title, &self.streams_dir.clone(), need, storage::Then::Stream { id, name, data, file });
     }
 
     fn stream_ready(&mut self, ctx: &egui::Context, data: Vec<u8>, info: TorrentInfo) {
@@ -535,10 +549,7 @@ impl App {
         videos.sort_by(|a, b| natural(&a.path, &b.path));
         match &videos[..] {
             [] => self.error(format!("{} has no video that can be streamed. You can still download it.", info.name)),
-            [only] => {
-                let path = self.begin_stream(&info.id, &info.name, data, only);
-                self.play_stream(ctx, &path);
-            }
+            [only] => self.start_stream(ctx, info.id, info.name, data, only.clone()),
             _ => self.pack = Some(Pack { id: info.id, name: info.name, data, videos }),
         }
     }
@@ -659,17 +670,14 @@ impl App {
                 Event::Fetched { hash, title, paused, save_path, result } => {
                     self.fetching.remove(&hash);
                     match result {
-                        Ok(data) => {
+                        Ok(data) if paused => {
                             self.took(&hash);
                             self.engine.send(Command::AddFile { data, save_path, paused });
-                            if paused {
-                                self.tab = Tab::Downloads;
-                                self.select(Some(hash));
-                                self.info("Untick the files you don't want, then press Start.");
-                            } else {
-                                self.info(format!("Added {title}"));
-                            }
+                            self.tab = Tab::Downloads;
+                            self.select(Some(hash));
+                            self.info("Untick the files you don't want, then press Start.");
                         }
+                        Ok(data) => self.add_if_it_fits(ctx, title, data, save_path),
                         Err(e) => self.error(format!("Could not get {title}: {e:#}")),
                     }
                 }
@@ -678,7 +686,8 @@ impl App {
                     for path in paths {
                         match std::fs::read(&path) {
                             Ok(data) => {
-                                self.engine.send(Command::AddFile { data, save_path: save_path.clone(), paused: false })
+                                let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                                self.add_if_it_fits(ctx, title, data, save_path.clone());
                             }
                             Err(e) => self.error(format!("Could not read {}: {e}", path.display())),
                         }
@@ -707,6 +716,7 @@ impl App {
                         Err(e) => self.error(format!("Could not get {title}: {e:#}")),
                     }
                 }
+                Event::Measured(usage) => self.measured(usage),
                 Event::StreamClosed { path, problem } => self.stream_closed(&path, problem),
                 Event::LookedUp { key, result } => {
                     self.looking_up = false;
@@ -757,6 +767,7 @@ impl App {
                 }
             }
         }
+        self.expire_streams();
         let mut finished = std::mem::take(&mut self.view.finished);
         finished.retain(|f| !f.path.starts_with(&dir));
         if self.library.add(finished) {
@@ -1352,8 +1363,18 @@ impl App {
                 });
             });
         });
-        if let Some(c) = command {
-            self.engine.send(c);
+        match command {
+            Some(Command::Resume(id)) => {
+                if let Some(t) = self.view.torrents.iter().find(|t| t.id == id).cloned() {
+                    // Some of it may be there without having been checked, such as after deleting one of its videos.
+                    let root = Path::new(&t.save_path).join(&t.name);
+                    let there = if root.is_dir() { crate::storage::folder(&root) } else { crate::storage::on_disk(&root) };
+                    let need = (t.wanted as u64).saturating_sub(there.max(t.done as u64));
+                    self.if_it_fits(ui.ctx(), &t.name, Path::new(&t.save_path), need, storage::Then::Resume(id));
+                }
+            }
+            Some(c) => self.engine.send(c),
+            None => {}
         }
         if removing.is_some() {
             self.removing = removing;
@@ -1514,6 +1535,7 @@ impl App {
             ui.end_row();
 
         });
+        settings_group(ui, "Storage", |ui| self.storage_settings(ui));
         settings_group(ui, "Watching", |ui| {
             let d = &mut self.draft;
             ui.label("Video player");
@@ -1613,6 +1635,8 @@ impl eframe::App for App {
         self.fix_dialog(ui.ctx());
         self.follow_dialog(ui.ctx());
         self.clear_dialog(ui.ctx());
+        self.clean_dialog(ui.ctx());
+        self.tight_dialog(ui.ctx());
         window::edges(ui); // last, to be on top of what reaches the edges
     }
 }

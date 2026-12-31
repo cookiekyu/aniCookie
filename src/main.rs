@@ -14,6 +14,7 @@ mod palettes;
 mod player;
 mod profile;
 mod settings;
+mod storage;
 mod stream;
 mod theme;
 mod titles;

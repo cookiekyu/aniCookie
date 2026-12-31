@@ -213,6 +213,8 @@ void Engine::discard_file(rust::Str id, std::int32_t index) {
     lt::add_torrent_params params;
     params.ti = info;
     params.added_time = s.added_time;
+    params.total_uploaded = s.all_time_upload; // for the ratio
+    params.total_downloaded = s.all_time_download;
     params.file_priorities = h.get_file_priorities();
     params.file_priorities.resize(static_cast<std::size_t>(info->layout().num_files()), lt::default_priority);
     params.file_priorities[static_cast<std::size_t>(index)] = lt::dont_download;
@@ -339,6 +341,9 @@ void Engine::poll() {
             p.set_int(lt::settings_pack::max_failcount, m_failcount);
             m_session->apply_settings(std::move(p));
             if (fp->handle.is_valid()) fp->handle.set_max_connections(100000 + m_failcount); // no limit of its own
+        } else if (auto const* del = lt::alert_cast<lt::torrent_delete_failed_alert>(a);
+            del && del->error == boost::system::errc::directory_not_empty) {
+            // Its files are gone. The folder stays, because something else is in it.
         } else if (lt::alert_cast<lt::torrent_error_alert>(a)
             || lt::alert_cast<lt::file_error_alert>(a)
             || lt::alert_cast<lt::torrent_delete_failed_alert>(a)

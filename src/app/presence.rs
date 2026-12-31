@@ -42,6 +42,11 @@ impl App {
         self.watching = Some(Watching { progress: p.clone(), title, line, cover, at: Instant::now(), time });
     }
 
+    /// Whether mpv has this video open, as far as is known.
+    pub(super) fn in_player(&self, path: &Path) -> bool {
+        self.watching.as_ref().is_some_and(|w| w.progress.path == path && w.progress.now != Now::Closed && !w.is_over())
+    }
+
     /// The show, the episode and the cover. Never the name of the file or torrent.
     fn describe(&self, path: &Path) -> (String, String, String) {
         let guess = self.library.get(path).map(titles::guess).unwrap_or_default();

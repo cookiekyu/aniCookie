@@ -1,7 +1,7 @@
 //! Runs libtorrent on its own thread. The window sends commands and reads snapshots,
 //! so slow disk or network work never freezes it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -138,6 +138,8 @@ pub enum Command {
     Stream { data: Option<Vec<u8>>, id: String, index: i32, save_path: PathBuf },
     /// Delete one streamed file and keep the rest of its torrent, paused.
     Discard { id: String, index: i32 },
+    /// Delete downloaded videos. The rest of their torrents stays, if there is anything to keep.
+    DeleteVideos(Vec<PathBuf>),
     FileSpan { id: String, index: i32, reply: Sender<Result<FileSpan>> },
     ReadPiece(PieceRequest),
     #[cfg(test)]
@@ -363,6 +365,10 @@ fn run(
                     selected = id;
                     changed = true;
                 }
+                Ok(Command::DeleteVideos(paths)) => {
+                    changed = true;
+                    messages.extend(delete_videos(&mut engine, &paths));
+                }
                 Ok(command) => {
                     changed = true;
                     if let Command::Remove { id, .. } | Command::Stream { id, .. } | Command::Discard { id, .. } = &command {
@@ -430,6 +436,47 @@ fn run(
     }
 }
 
+/// What comes with a video and is of no use without it.
+fn is_companion(path: &str) -> bool {
+    const KINDS: &[&str] = &["ass", "ssa", "srt", "vtt", "sub", "idx", "sup", "ttf", "otf", "nfo", "txt", "url", "md5", "sfv", "jpg", "jpeg", "png"];
+    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| KINDS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Returns what went wrong.
+fn delete_videos(engine: &mut cxx::UniquePtr<ffi::Engine>, paths: &[PathBuf]) -> Vec<String> {
+    let mut left: HashSet<&PathBuf> = paths.iter().collect();
+    let mut problems = Vec::new();
+    for t in engine.statuses().unwrap_or_default() {
+        let files = engine.files(&t.id, false).unwrap_or_default();
+        let (gone, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| paths.contains(&Path::new(&t.save_path).join(&f.path)));
+        if gone.is_empty() {
+            continue;
+        }
+        for f in &gone {
+            left.remove(&Path::new(&t.save_path).join(&f.path));
+        }
+        let keep = rest.iter().any(|f| f.size > 0 && (f.wanted || f.done == f.size) && !is_companion(&f.path));
+        let result = if keep {
+            let discarded = gone.iter().try_for_each(|f| engine.pin_mut().discard_file(&t.id, f.index));
+            // That leaves it paused.
+            let resumed = if matches!(t.state, State::Paused | State::Error) { Ok(()) } else { engine.pin_mut().resume(&t.id) };
+            discarded.and(resumed)
+        } else {
+            engine.pin_mut().remove(&t.id, true)
+        };
+        problems.extend(result.err().map(|e| e.to_string()));
+    }
+    // Their torrents were removed before.
+    for path in left {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            problems.push(format!("Could not delete {}: {e}", path.display()));
+        }
+    }
+    problems
+}
+
 /// Complete videos in torrents that changed since the last call. `seen` holds what was looked at.
 fn finished_videos(
     engine: &ffi::Engine,
@@ -484,7 +531,7 @@ fn apply(mut engine: std::pin::Pin<&mut ffi::Engine>, command: Command) -> Resul
         #[cfg(test)]
         Command::ConnectPeer { id, port } => engine.connect_peer(&id, "127.0.0.1", port)?,
         // Handled by `run`.
-        Command::Select(_) | Command::FileSpan { .. } | Command::ReadPiece(_) | Command::Shutdown => {}
+        Command::Select(_) | Command::DeleteVideos(_) | Command::FileSpan { .. } | Command::ReadPiece(_) | Command::Shutdown => {}
     }
     Ok(())
 }

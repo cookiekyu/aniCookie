@@ -106,7 +106,7 @@ impl App {
             let hash = &release.info_hash;
             if self.view.torrents.iter().chain(&self.streams).any(|t| t.id == *hash) {
                 self.took(hash);
-            } else if !self.fetching.contains(hash) {
+            } else if !self.fetching.contains(hash) && !self.storage.declined.contains(hash) {
                 self.fetch(ctx, release, false);
             }
         }

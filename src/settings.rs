@@ -20,6 +20,9 @@ pub struct Settings {
     pub port_forwarding: bool,
     /// Use the Windows default player even when mpv is installed.
     pub default_player: bool,
+    /// Delete streams that were not played for `expire_days`.
+    pub expire_streams: bool,
+    pub expire_days: u32,
     /// Get proper names and posters from AniList.
     pub anilist: bool,
     /// Show what you are watching on your Discord profile.
@@ -47,6 +50,8 @@ impl Default for Settings {
             port: 6881,
             port_forwarding: true,
             default_player: false,
+            expire_streams: false,
+            expire_days: 14,
             anilist: true,
             discord: false,
             updates: true,

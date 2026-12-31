@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::history::now;
+
 /// Only these are ever opened, so a program hidden in a torrent cannot be started from here.
 const VIDEO: &[&str] =
     &["mkv", "mp4", "avi", "webm", "m4v", "mov", "ts", "m2ts", "mpg", "mpeg", "wmv", "flv", "ogm", "ogv"];
@@ -37,6 +39,8 @@ pub struct Video {
     pub watched: bool,
     /// Set for videos that are streamed: temporary, and deleted once watched.
     pub stream: Option<StreamSource>,
+    /// When a stream was last played, in seconds since 1970.
+    pub used: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,6 +109,7 @@ impl Library {
             group: video.group,
             size: video.size,
             stream: Some(source),
+            used: now(),
             ..Default::default()
         });
     }
@@ -112,13 +117,28 @@ impl Library {
     /// Makes it the newest.
     pub fn touch(&mut self, path: &Path) {
         if let Some(i) = self.videos.iter().position(|v| v.path == path) {
-            let video = self.videos.remove(i);
+            let mut video = self.videos.remove(i);
+            video.used = now();
             self.videos.push(video);
         }
     }
 
     pub fn remove(&mut self, path: &Path) {
         self.videos.retain(|v| v.path != path);
+    }
+
+    /// Starts counting from now for streams from before this was kept track of. Returns whether there were any.
+    pub fn date_streams(&mut self) -> bool {
+        let mut any = false;
+        for v in self.videos.iter_mut().filter(|v| v.stream.is_some() && v.used == 0) {
+            (v.used, any) = (now(), true);
+        }
+        any
+    }
+
+    /// Oldest first, also those that are no longer there.
+    pub fn downloads(&self) -> impl Iterator<Item = &Video> {
+        self.videos.iter().filter(|v| v.stream.is_none())
     }
 
     /// Newest first.
@@ -135,6 +155,11 @@ impl Library {
         self.videos.iter().find(|v| v.path == path)
     }
 
+    #[cfg(test)]
+    pub fn set_used(&mut self, path: &Path, at: u64) {
+        self.videos.iter_mut().filter(|v| v.path == path).for_each(|v| v.used = at);
+    }
+
     pub fn set_watched(&mut self, path: &Path, watched: bool) {
         if let Some(v) = self.videos.iter_mut().find(|v| v.path == path) {
             v.watched = watched;
@@ -145,6 +170,7 @@ impl Library {
     pub fn set_progress(&mut self, path: &Path, position: f64, duration: f64, ended: bool) {
         let Some(v) = self.videos.iter_mut().find(|v| v.path == path) else { return };
         v.duration = duration;
+        v.used = now();
         // The last tenth is usually credits. The player also reports an end when a stream breaks
         // off, so that alone only counts for a file of unknown length.
         let complete = if duration > 0.0 { position >= duration * 0.9 } else { ended && v.stream.is_none() };
