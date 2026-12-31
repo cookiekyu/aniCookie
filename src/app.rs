@@ -1,4 +1,5 @@
 mod anime;
+mod sync;
 mod watch;
 
 use std::cell::Cell;
@@ -13,7 +14,8 @@ use anyhow::Result;
 use eframe::egui::{self, Align, Color32, Key, Layout, ProgressBar, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 
-use crate::anilist::{self, Show, Shows};
+use crate::account::{Account, Watched};
+use crate::anilist::{self, Show, Shows, Update};
 use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
 use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
 use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
@@ -62,6 +64,9 @@ enum Event {
     Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
     GotPicture { of: (i64, Art), texture: Option<egui::TextureHandle> },
     FixFound { text: String, result: Result<Vec<Show>> },
+    /// The name of the account and its code.
+    SignedIn(Result<(String, String)>),
+    Sent { item: Watched, title: String, result: Result<Update> },
 }
 
 /// The answer to a search.
@@ -186,6 +191,8 @@ pub struct App {
     /// The show whose page is open, by `Shelf::id`.
     open: Option<String>,
 
+    account: Account,
+    sync: sync::Sync,
     anilist: Arc<anilist::Client>,
     shows: Shows,
     /// One lookup at a time; AniList limits requests.
@@ -222,7 +229,8 @@ impl App {
         let settings_path = dir.join("settings.json");
         let (settings, problem) = Settings::load(&settings_path);
         let (mut library, library_problem) = Library::load(dir.join("library.json"));
-        let problem = problem.or(library_problem);
+        let (account, account_problem) = Account::load(dir.join("account.json"));
+        let problem = problem.or(library_problem).or(account_problem);
         let streams_dir = dir.join("streaming");
         let engine = EngineHandle::start(&dir.join("torrents"), &streams_dir, settings.engine_config())?;
         let server = Server::start(engine.commands())?;
@@ -262,6 +270,8 @@ impl App {
             shelf_read: None,
             hide_watched: Cell::new(false),
             open: None,
+            account,
+            sync: Default::default(),
             anilist: Arc::new(anilist::Client::new()),
             shows: Shows::load(dir.join("shows.json")),
             looking_up: false,
@@ -618,8 +628,13 @@ impl App {
                 }
                 Event::PickedFolder(path) => self.draft.download_dir = path,
                 Event::Played(p) => {
+                    let watched = |app: &Self| app.library.get(&p.path).is_some_and(|v| v.watched);
+                    let before = watched(self);
                     self.library.set_progress(&p.path, p.position, p.duration, p.ended);
                     self.library_changed();
+                    if watched(self) && !before {
+                        self.finished_watching(&p.path);
+                    }
                 }
                 Event::PlayFailed(text) => self.error(text),
                 Event::StreamReady { hash, title, result } => {
@@ -655,6 +670,8 @@ impl App {
                 Event::GotPicture { of, texture } => {
                     self.art.insert(of, texture.map_or(Picture::Missing, Picture::Ready));
                 }
+                Event::SignedIn(result) => self.signed_in(result),
+                Event::Sent { item, title, result } => self.sent(&item, &title, result),
                 Event::FixFound { text, result } => {
                     if let Some(fix) = self.fix.as_mut().filter(|f| f.text == text) {
                         fix.searching = false;
@@ -765,7 +782,7 @@ impl App {
         if !self.looking_up && !waiting {
             let client = self.anilist.clone();
             let outdated = self.shows.outdated();
-            if let Some((key, guess)) = unknown {
+            if let Some((key, guess)) = unknown.or_else(|| self.unknown_watched()) {
                 self.looking_up = true;
                 self.spawn(ctx, move || Some(Event::LookedUp { key, result: client.find(&guess) }));
             } else if !outdated.is_empty() {
@@ -900,6 +917,8 @@ impl App {
         ui.horizontal_centered(|ui| {
             let count = self.view.torrents.len();
             let downloads = if count == 0 { "Downloads".into() } else { format!("Downloads ({count})") };
+            let unsure = self.unsure();
+            let settings = if unsure == 0 { "Settings".into() } else { format!("Settings ({unsure})") };
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.label(theme::bold("Nyaa", 19.0).color(theme::NAV_LINE));
             ui.label(theme::bold(" Downloader", 19.0).color(theme::NAV_ACTIVE));
@@ -909,7 +928,7 @@ impl App {
                 (Tab::Search, "Search"),
                 (Tab::Watch, "Watch"),
                 (Tab::Downloads, downloads.as_str()),
-                (Tab::Settings, "Settings"),
+                (Tab::Settings, settings.as_str()),
             ] {
                 if theme::nav_link(ui, name, self.tab == tab).clicked() {
                     self.tab = tab;
@@ -1338,6 +1357,7 @@ impl App {
     }
 
     fn settings_contents(&mut self, ui: &mut Ui) {
+        self.account_settings(ui);
         settings_group(ui, "Downloads", |ui| {
             let d = &mut self.draft;
             ui.label("Download folder");
@@ -1426,6 +1446,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.handle_events(&ui.ctx().clone());
         self.refresh_shelf(ui.ctx());
+        self.send_watched(ui.ctx());
         let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin::symmetric(28, 0));
         egui::Panel::top("tabs").frame(nav).exact_size(60.0).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         self.message_bar(ui);

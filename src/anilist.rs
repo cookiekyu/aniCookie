@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::account::{Step, step};
 use crate::titles::{Guess, normal, split_season};
 
 const API: &str = "https://graphql.anilist.co";
@@ -232,15 +233,72 @@ fn best_match(shows: Vec<Show>, guess: &Guess) -> Option<(f64, Show)> {
     best
 }
 
+/// AniList did not accept the sign-in code.
+#[derive(Debug)]
+pub struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("AniList needs you to sign in again")
+    }
+}
+
+impl std::error::Error for SignedOut {}
+
+/// What finishing an episode did to your list.
+#[derive(Debug, PartialEq)]
+pub enum Update {
+    Unchanged,
+    NoSuchEpisode,
+    Progress { episode: u32, of: Option<u32> },
+    Completed,
+}
+
 pub struct Client {
+    api: String,
     agent: ureq::Agent,
     last: Mutex<Option<Instant>>,
 }
 
 impl Client {
     pub fn new() -> Self {
+        Self::at(API)
+    }
+
+    /// Tests use a stand-in for AniList.
+    pub(crate) fn at(api: &str) -> Self {
         let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build();
-        Self { agent: config.into(), last: Mutex::new(None) }
+        Self { api: api.into(), agent: config.into(), last: Mutex::new(None) }
+    }
+
+    /// Whose code this is.
+    pub fn account_name(&self, token: &str) -> Result<String> {
+        let answer = self.send_as(Some(token), "{Viewer{name}}", json!({}))?;
+        let answer: Value = serde_json::from_str(&answer).context("AniList sent an unreadable answer")?;
+        Ok(answer["data"]["Viewer"]["name"].as_str().context("AniList sent an unexpected answer")?.to_owned())
+    }
+
+    /// Brings your list up to date after you finished an episode of a show.
+    pub fn watched(&self, token: &str, show: i64, episode: Option<u32>) -> Result<Update> {
+        let query = "query($id:Int){Media(id:$id){episodes format nextAiringEpisode{episode} \
+            mediaListEntry{status progress repeat startedAt{year} completedAt{year}}}}";
+        let answer: Value = serde_json::from_str(&self.send_as(Some(token), query, json!({ "id": show }))?)?;
+        let media = answer["data"]["Media"].as_object().map(|_| &answer["data"]["Media"]);
+        let media = media.context("AniList sent an unexpected answer")?;
+        let (arguments, progress, completed) = match step(media, episode) {
+            Step::Nothing => return Ok(Update::Unchanged),
+            Step::NoSuchEpisode => return Ok(Update::NoSuchEpisode),
+            Step::Change { arguments, progress, completed } => (arguments, progress, completed),
+        };
+        let change = format!("mutation($id:Int){{SaveMediaListEntry(mediaId:$id,{arguments}){{progress}}}}");
+        let answer: Value = serde_json::from_str(&self.send_as(Some(token), &change, json!({ "id": show }))?)?;
+        if answer["data"]["SaveMediaListEntry"]["progress"].as_u64() != Some(progress.into()) {
+            bail!("AniList did not save the change");
+        }
+        if completed {
+            return Ok(Update::Completed);
+        }
+        Ok(Update::Progress { episode: progress, of: media["episodes"].as_u64().and_then(|n| n.try_into().ok()) })
     }
 
     pub fn search(&self, text: &str) -> Result<Vec<Show>> {
@@ -281,6 +339,10 @@ impl Client {
     }
 
     fn send(&self, query: &str, variables: Value) -> Result<String> {
+        self.send_as(None, query, variables)
+    }
+
+    fn send_as(&self, token: Option<&str>, query: &str, variables: Value) -> Result<String> {
         {
             let mut last = self.last.lock().unwrap();
             if let Some(wait) = last.and_then(|t| MIN_GAP.checked_sub(t.elapsed())) {
@@ -289,13 +351,25 @@ impl Client {
             *last = Some(Instant::now());
         }
         let body = json!({ "query": query, "variables": variables }).to_string();
-        let request = self.agent.post(API).header("Content-Type", "application/json").header("Accept", "application/json");
-        let mut response = match request.send(body) {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(429)) => bail!("AniList is limiting requests"),
-            Err(ureq::Error::StatusCode(code)) => bail!("AniList answered with error {code}"),
-            Err(e) => return Err(e).context("Could not reach AniList"),
-        };
+        let mut request = self.agent.post(&self.api).header("Content-Type", "application/json").header("Accept", "application/json");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        // The text of an error tells a bad sign-in from other mistakes.
+        let request = request.config().http_status_as_error(false).build();
+        let mut response = request.send(body).context("Could not reach AniList")?;
+        match response.status().as_u16() {
+            200..=299 => {}
+            429 => bail!("AniList is limiting requests"),
+            401 if token.is_some() => return Err(SignedOut.into()),
+            code => {
+                let text = response.body_mut().read_to_string().unwrap_or_default();
+                if code == 400 && token.is_some() && text.contains("Invalid token") {
+                    return Err(SignedOut.into());
+                }
+                bail!("AniList answered with error {code}");
+            }
+        }
         Ok(response.body_mut().read_to_string()?)
     }
 
@@ -387,6 +461,16 @@ impl Shows {
 
     pub fn get(&self, key: &str) -> Option<&Show> {
         self.shows.get(&self.answers.get(key)?.show?)
+    }
+
+    /// Like `get`, but only if you chose the show or its season fits. A season AniList does not
+    /// list leads to the first one, which is fine for a poster but not for changing your list.
+    pub fn get_sure(&self, key: &str) -> Option<&Show> {
+        let show = self.get(key)?;
+        let season = key.split('|').nth(1)?.parse().ok();
+        let names = std::iter::once(show.romaji.as_str()).chain(show.english.as_deref());
+        let listed = names.filter_map(|n| split_season(n).1).next().or(Some(1));
+        (self.answers[key].chosen || season == listed).then_some(show)
     }
 
     /// Shows whose facts are missing or old.
@@ -483,6 +567,15 @@ mod tests {
         assert_eq!(shows.shows[&7].romaji, "Gone");
         assert!(shows.outdated().is_empty());
         assert_eq!(plain("One &amp; <i>two</i>.<br><br>\n<br>\nThree"), "One & two.\n\nThree");
+    }
+
+    /// Uses the real site, with a code it cannot know.
+    #[test]
+    #[ignore = "needs the network"]
+    fn live_refuses_a_made_up_code() {
+        let client = Client::new();
+        assert!(client.account_name("made-up-code-for-a-test").unwrap_err().is::<SignedOut>());
+        assert!(client.watched("made-up-code-for-a-test", 154587, Some(1)).unwrap_err().is::<SignedOut>());
     }
 
     /// Uses the real site.

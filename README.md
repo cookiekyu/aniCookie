@@ -57,6 +57,25 @@ or torrent name. Answers are stored, so each show is looked up once. If a match
 is wrong, press **Wrong show?** and pick the right one. Files on disk keep their
 names, because renaming them would break seeding. Turn it off under Settings.
 
+### Syncing with your AniList account
+
+Sign in once under **Settings**, and finishing an episode updates your AniList list.
+The last episode, or a film, sets the show to Completed.
+
+1. Press **Create one on AniList** and register an app there. Any name will do; the
+   redirect URL must be `https://anilist.co/api/v2/oauth/pin`. Type the ID it gets into the app.
+2. Press **Open AniList**, allow it, and copy the code it shows.
+3. Paste the code and press **Sign in**.
+
+- An episode counts as finished at 90% in mpv, or when you tick **Watched**.
+- Your list only moves forward: unticking an episode, or watching a completed show
+  again, changes nothing. A show set to Rewatching on AniList is followed.
+- Only what you finish after signing in is sent. Without a connection it waits and is sent later.
+- If the show or season is not certain, nothing is sent until you choose it under Settings.
+- AniList has no limited permissions, so the code gives full access to your account. It is
+  stored encrypted by Windows for your user and sent only to AniList. Remove the access
+  under Apps in your AniList settings.
+
 ## Good to know
 
 - Season, Episode and **Complete season** on the Search page go by how releases are
@@ -83,6 +102,8 @@ names, because renaming them would break seeding. Turn it off under Settings.
 | `src/theme.rs` | Colours, fonts and cover cards, after AniList |
 | `src/app/anime.rs` | The Anime page |
 | `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/app/sync.rs` | Sends finished episodes to your AniList list |
+| `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |

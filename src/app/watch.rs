@@ -128,8 +128,12 @@ impl App {
             }
             Some(Act::DeleteEpisode(video)) => self.delete_episode(&video),
             Some(Act::Mark(path, watched)) => {
+                let before = self.library.get(&path).is_some_and(|v| v.watched);
                 self.library.set_watched(&path, watched);
                 self.library_changed();
+                if watched && !before {
+                    self.finished_watching(&path);
+                }
             }
             Some(Act::Fix(fix)) => {
                 self.fix = Some(fix);
