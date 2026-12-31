@@ -1,5 +1,5 @@
 //! The Anime page, where the app starts: shows that are on now, or those you search for on AniList,
-//! each with a button that looks for it on Nyaa.
+//! each with a cover that leads to a search for it on Nyaa.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -135,15 +135,14 @@ impl App {
                                 progress: 0.0,
                                 badge: None,
                                 play: "",
+                                hint: "Find on Nyaa",
                             };
                             let top = ui.cursor().min;
-                            let clicked = card.show(ui, width).open;
+                            if card.show(ui, width).open {
+                                find = Some(show.clone());
+                            }
                             if ui.is_rect_visible(egui::Rect::from_min_max(top, ui.cursor().right_top())) {
                                 visible.push(show.clone());
-                            }
-                            let button = ui.add_sized([width, 32.0], Button::new("Find on Nyaa"));
-                            if clicked || button.clicked() {
-                                find = Some(show.clone());
                             }
                         });
                     });
@@ -347,6 +346,8 @@ mod tests {
         wait(&mut h, "search", |a| a.anime.found.as_ref().is_some_and(|l| !l.shows.is_empty()));
         wait(&mut h, "found covers", |a| a.art.values().all(|p| !matches!(p, Picture::Loading)));
         assert_eq!(h.state().anime.list().shows[0].romaji, "Sousou no Frieren");
+        h.get_by_label("Frieren: Beyond Journey’s End").hover();
+        h.run_steps(45);
         h.render().unwrap().save(out.join("18-anime-search.png")).unwrap();
         h.get_by_label("Back to airing").click();
         h.run_steps(3);
@@ -355,7 +356,7 @@ mod tests {
         let ctx = h.ctx.clone();
         h.state_mut().search_anime(&ctx);
         wait(&mut h, "search again", |a| !a.anime.list().shows.is_empty());
-        h.get_all_by_label("Find on Nyaa").next().unwrap().click();
+        h.get_by_label("Frieren: Beyond Journey’s End").click();
         h.run_steps(3);
         wait(&mut h, "results", |a| a.tab == Tab::Search && a.results.as_ref().is_some_and(|r| !r.releases.is_empty()));
         h.get_by_label("Open on nyaa.si");

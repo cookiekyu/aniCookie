@@ -22,8 +22,9 @@ The finished program is `target\release\nyaa-downloader.exe`.
 
 The app opens on the Anime page. It lists the anime that is on now, from
 [AniList](https://anilist.co), with the time until the next episode. Use the search
-box to find any other show there. **Find on Nyaa** searches for the show and opens the
-Search page, where **Open on nyaa.si** shows the same results in your browser.
+box to find any other show there. Click a cover to find the
+show on Nyaa. That opens the Search page, where **Open on nyaa.si** shows the same
+results in your browser.
 
 ## Streaming
 

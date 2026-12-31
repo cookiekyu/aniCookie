@@ -102,9 +102,11 @@ impl App {
             if let Some(show) = &shelf.show {
                 self.load_art(ui.ctx(), show, Art::Banner);
             }
+            let page = ui.max_rect();
             egui::ScrollArea::vertical().id_salt(&shelf.id).auto_shrink(false).show(ui, |ui| {
                 self.show_page(ui, shelf, stream, &mut act);
             });
+            self.back_button(ui, page, &mut act);
         } else {
             egui::ScrollArea::vertical().id_salt("shelves").auto_shrink(false).show(ui, |ui| {
                 ui.add_space(28.0);
@@ -244,6 +246,7 @@ impl App {
             progress: shelf.progress(),
             badge,
             play: &play,
+            hint: "",
         };
         ui.push_id(&shelf.id, |ui| card.show(ui, width)).inner
     }
@@ -264,12 +267,6 @@ impl App {
         } else {
             let color = show.and_then(|s| parse_color(&s.color)).unwrap_or(c.raised);
             ui.painter().rect_filled(rect, 0, c.nav.lerp_to_gamma(color, 0.35));
-        }
-        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(28.0, 16.0))));
-        let back = Button::new(RichText::new("← Library").color(Color32::WHITE)).fill(Color32::from_black_alpha(170));
-        let escape = ui.input(|i| i.key_pressed(Key::Escape)) && self.fix.is_none() && self.pack.is_none();
-        if corner.add(back).clicked() || escape {
-            *act = Some(Act::Back);
         }
 
         egui::Frame::new().fill(c.panel).show(ui, |ui| {
@@ -350,6 +347,17 @@ impl App {
             });
         });
         ui.add_space(28.0);
+    }
+
+    /// Stays in the corner of `page` while what is under it scrolls, so call it after that is drawn.
+    fn back_button(&self, ui: &mut Ui, page: Rect, act: &mut Option<Act>) {
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(page.shrink2(vec2(28.0, 16.0))));
+        // Nearly solid, to be readable on top of text.
+        let back = Button::new(RichText::new("← Library").color(Color32::WHITE)).fill(Color32::from_black_alpha(215));
+        let escape = ui.input(|i| i.key_pressed(Key::Escape)) && self.fix.is_none() && self.pack.is_none();
+        if corner.add(back).clicked() || escape {
+            *act = Some(Act::Back);
+        }
     }
 
     fn main_button(&self, ui: &mut Ui, shelf: &Shelf, stream: Option<&TorrentStatus>, width: f32, act: &mut Option<Act>) {

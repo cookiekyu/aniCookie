@@ -502,6 +502,8 @@ pub struct Card<'a> {
     pub progress: f32,
     pub badge: Option<String>,
     pub play: &'a str,
+    /// What a click does, shown on the cover under the pointer.
+    pub hint: &'a str,
 }
 
 #[derive(Default)]
@@ -564,6 +566,16 @@ impl Card<'_> {
         let font = FontId::proportional(12.0);
         let note = painter.layout(self.note.to_owned(), font, c.weak, width);
         painter.with_clip_rect(below).galley(below.min + vec2(0.0, used + 2.0), note, c.weak);
+
+        if !self.hint.is_empty() && t > 0.0 {
+            moved(ui, |_| {
+                let galley = painter.layout_no_wrap(self.hint.to_owned(), FontId::new(14.0, bold_family()), Color32::WHITE);
+                let pill = Rect::from_center_size(cover.center(), galley.size() + vec2(28.0, 16.0));
+                painter.rect_filled(pill, 5, DARK.accent.gamma_multiply(t));
+                painter.galley_with_override_text_color(pill.center() - galley.size() / 2.0, galley, Color32::WHITE.gamma_multiply(t));
+                ((), by * scaled(pill, 0.7 + 0.3 * bounce.max(0.0)))
+            });
+        }
 
         let mut clicks = CardClicks::default();
         if !self.play.is_empty() && (lit || t > 0.0) {

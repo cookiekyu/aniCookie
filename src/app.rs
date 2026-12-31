@@ -1801,6 +1801,19 @@ pub(crate) mod tests {
         h.get_by_label("Resume 12:34").hover();
         h.run_steps(45);
         save(&mut h, "12-hover-row.png");
+        // The way back stays in view, and works, at the bottom of the page.
+        let top = h.get_by_label("← Library").rect();
+        let before = h.get_by_label("Resume 12:34").rect().top();
+        h.get_by_label("Episode 10").scroll_to_me();
+        h.run_steps(45);
+        assert!(h.get_by_label("Resume 12:34").rect().top() < before - 50.0, "the page scrolled");
+        assert!((h.get_by_label("← Library").rect().min - top.min).length() < 1.0);
+        save(&mut h, "19-back-button.png");
+        h.get_by_label("← Library").click();
+        h.run_steps(3);
+        assert!(h.state().open.is_none());
+        h.get_by_label("Frieren: Beyond Journey’s End").click();
+        h.run_steps(45);
         h.get_by_label("Wrong show?").click();
         h.run_steps(2);
         wait(&mut h, |a| a.fix.as_ref().is_some_and(|f| f.found.is_some()));
