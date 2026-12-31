@@ -1,5 +1,6 @@
 //! Records the moving pictures for the README, from the app itself.
 //! `cargo test preview -- --ignored` makes them again in `target/preview`. It needs ffmpeg.
+//! `docs/previews/player.py` records the player.
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
@@ -239,5 +240,43 @@ fn preview_watch() {
     }
     f.click("Watch");
     f.film(100);
+    f.end();
+}
+
+#[test]
+#[ignore = "needs a graphics driver and ffmpeg"]
+fn preview_storage() {
+    let _turn = tests::drawing();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Film::start(tmp.path(), 26903, "storage");
+    // The real one has the name of the Windows user in it.
+    f.h.state_mut().draft.download_dir = r"D:\Anime".into();
+    f.h.state_mut().tab = Tab::Settings;
+    f.wait("measured", App::is_measured);
+    f.h.state_mut().example_usage();
+    f.h.run_steps(60);
+    f.film(30);
+    f.glide(pos2(700.0, 500.0));
+    // Down to the storage panel.
+    while f.h.get_by_label("Drive C:").rect().top() > 170.0 {
+        let before = f.h.get_by_label("Drive C:").rect().top();
+        f.scroll(120.0);
+        f.film(12);
+        if (before - f.h.get_by_label("Drive C:").rect().top()).abs() < 0.5 {
+            break;
+        }
+    }
+    f.film(40);
+    let row = f.h.get_by_label("Drive C:").rect();
+    for x in [60.0, 420.0, 1000.0] {
+        f.glide(pos2(x, row.bottom() + 16.0));
+        f.film(40);
+    }
+    f.click("Delete watched downloads…");
+    f.film(110);
+    f.click("Cancel");
+    f.film(20);
+    f.over("Play in a separate mpv window, not inside the app");
+    f.film(60);
     f.end();
 }

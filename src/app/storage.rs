@@ -388,6 +388,22 @@ impl App {
 }
 
 #[cfg(test)]
+impl App {
+    /// Shows made-up numbers from now on, for pictures.
+    pub(super) fn example_usage(&mut self) {
+        let gib = 1u64 << 30;
+        let videos: Vec<_> = (1..=12).map(|i| (PathBuf::from(format!("[Group] A show with a name - {i:02} [1080p].mkv")), gib * 7 / 5)).collect();
+        let drives = vec![Drive { name: "C:".into(), free: 327 * gib, all: 930 * gib, ours: 21 * gib }];
+        self.measured(Usage { streams: vec![("a".into(), 3 * gib), ("b".into(), gib)], watched: videos[..9].into(), downloads: videos, drives });
+        self.storage.reading = true; // keeps these numbers
+    }
+
+    pub(super) fn is_measured(&self) -> bool {
+        self.storage.usage.is_some()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::tests::make_named;
@@ -595,12 +611,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut h = open(tmp.path(), 26899);
         let gib = 1u64 << 30;
-        let videos: Vec<_> = (1..=12).map(|i| (PathBuf::from(format!("[Group] A show with a name - {i:02} [1080p].mkv")), gib * 7 / 5)).collect();
         h.state_mut().tab = Tab::Settings;
         wait(&mut h, "measured", |a| a.storage.usage.is_some());
-        let usage = Usage { streams: vec![("a".into(), 3 * gib), ("b".into(), gib)], downloads: videos.clone(), watched: videos[..9].into(), drives: vec![Drive { name: "C:".into(), free: 327 * gib, all: 930 * gib, ours: 21 * gib }] };
-        h.state_mut().measured(usage);
-        h.state_mut().storage.reading = true; // keeps these numbers
+        h.state_mut().example_usage();
         for theme in ["hinano", "hinano-light", "nord", "auto"] {
             let ctx = h.ctx.clone();
             h.state_mut().set_theme(&ctx, theme);

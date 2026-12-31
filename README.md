@@ -2,16 +2,41 @@
 
 # AniCookie
 
-A Windows desktop app that searches nyaa.si and downloads with a built-in
-[libtorrent](https://libtorrent.org). Written in Rust, with an
-[egui](https://github.com/emilk/egui) window. No separate torrent client is needed.
+A Windows desktop app to find anime on nyaa.si, download or stream it, and watch it in the
+same window. Downloads use a built-in [libtorrent](https://libtorrent.org), so no separate
+torrent client is needed. Written in Rust, with an [egui](https://github.com/emilk/egui) window.
 
 Only download what you have the right to. Other peers can see your IP address,
 as with any torrent client.
 
+## What it does
+
+**Find anime.** See what is on now, follow a show for new episodes, and search by season,
+episode, release group and quality.
+
 ![Following a show that is airing, then searching for one and finding its releases on Nyaa](docs/previews/find.gif)
 
+**Keep a library.** Shows get their covers and proper names, and the app remembers where you
+stopped and what you have watched. Pick one of 12 themes.
+
 ![The library, the page of a show with its episodes, and changing the theme](docs/previews/watch.gif)
+
+**Watch in the app.** Downloads and streams play in the window. Choose subtitles and audio,
+change the volume with the mouse wheel, and go on to the next episode.
+
+![A video playing in the app: choosing subtitles and audio, changing the volume, jumping ahead and going to the next episode](docs/previews/player.gif)
+
+**Keep space free.** See what your videos take up, and delete the streams and downloads you
+are done with.
+
+![Storage under Settings: how full the drive is, what the videos take, and the question before deleting the watched ones](docs/previews/storage.gif)
+
+It can also:
+
+- update your [AniList list](#syncing-with-your-anilist-account) when you finish an episode, and [show your profile](#your-profile)
+- show what you are watching [on Discord](#discord-status)
+- keep a [history](#history) of what you watched
+- [update itself](#updates)
 
 ## Run
 
@@ -25,7 +50,7 @@ There is no installer.
 | --- | --- |
 | Windows | 10 or 11, 64-bit |
 | [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) | **Required.** Many computers already have it. Install it if Windows says that `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll` was not found. |
-| [mpv](https://mpv.io/installation/) | For **Stream**, and to remember your position, mark episodes as watched and go on to the next one. Searching and downloading work without it. |
+| [mpv](https://mpv.io/installation/) | For **Stream** and for watching in the app, where it remembers your position, marks episodes as watched and goes on to the next one. Searching and downloading work without it. |
 | Internet connection | For Nyaa, AniList and the downloads themselves |
 
 The app finds mpv if `mpv.exe` is in `C:\Program Files\mpv`, on your `PATH`, or installed
@@ -104,8 +129,8 @@ screen or go back, and pull any edge or corner to resize it.
 
 ## Streaming
 
-**Stream** on a search result plays a video in [mpv](https://mpv.io) while it
-arrives. Nothing is kept: the files go to a temporary folder and are deleted
+**Stream** on a search result plays a video in the app while it
+arrives. It needs [mpv](https://mpv.io). Nothing is kept: the files go to a temporary folder and are deleted
 when you close the player after watching at least 90%. If you stop earlier, they
 stay so you can resume from the Watch page, or press Delete there.
 
@@ -264,7 +289,8 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/presence.rs` | What the Discord status says |
 | `src/app/updates.rs` | Offers new versions of the app |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
-| `src/app/preview.rs` | Records the GIFs in this file |
+| `src/app/preview.rs` | Records the GIFs in this file, except the one of the player |
+| `docs/previews/player.py` | Records the GIF of the player |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
 | `src/profile.rs` | Your profile and what you are watching, from AniList |
@@ -284,4 +310,5 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 cargo test                  # includes a real transfer between two local peers
 cargo test -- --ignored     # uses nyaa.si, AniList, mpv and ffmpeg; saves pictures to target\screenshots
 cargo test preview -- --ignored   # records the GIFs above, into target\preview
+python docs\previews\player.py     # records the one of the player, from the release build
 ```
