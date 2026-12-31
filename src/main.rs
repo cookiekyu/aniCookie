@@ -10,6 +10,7 @@ mod settings;
 mod stream;
 mod theme;
 mod titles;
+mod wanted;
 
 use std::fs::File;
 use std::path::PathBuf;

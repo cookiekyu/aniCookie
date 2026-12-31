@@ -19,7 +19,7 @@ pub struct Guess {
 
 macro_rules! regex {
     ($name:ident, $pattern:literal) => {
-        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());
+        pub(crate) static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pattern).unwrap());
     };
 }
 regex!(LEADING_TAGS, r"^(?:\s*(?:\[[^\]]*\]|【[^】]*】)[\s-]*)+");
@@ -41,6 +41,18 @@ regex!(
 // A plain number at the end, as in `Show 2`, but not `Show Part 2`.
 regex!(NUMBERED, r"(?i)^(.*?)(\S+)\s([2-9])$");
 regex!(ROMAN, r"\s(II|III|IV)$");
+regex!(PART, r"(?i)\s(?:part|cour)\s*\d{1,2}$");
+
+/// What to type into Nyaa's search to find a show: release names mark seasons in many ways,
+/// and punctuation such as `-` and `"` has a meaning there.
+pub fn search_text(title: &str) -> String {
+    let title = YEAR.replace_all(title, " ");
+    // What follows the season is usually the name of that season.
+    let end = SEASON.find(&title).map(|m| m.start()).filter(|at| *at > 0).unwrap_or(title.len());
+    let title = PART.replace(title[..end].trim(), "");
+    let words: String = split_season(&title).0.chars().map(|c| if c.is_alphanumeric() || "'’".contains(c) { c } else { ' ' }).collect();
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Takes a season marker out of a title.
 pub fn split_season(title: &str) -> (String, Option<u32>) {
@@ -167,6 +179,22 @@ impl Guess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_text_suits_nyaa() {
+        for (title, text) in [
+            ("Kyouran Reijou Nia Liston", "Kyouran Reijou Nia Liston"),
+            ("Disney Twisted-Wonderland: THE ANIMATION - Season 2: EPISODE of SAVANACLAW", "Disney Twisted Wonderland THE ANIMATION"),
+            ("Re:ZERO -Starting Life in Another World- Season 4", "Re ZERO Starting Life in Another World"),
+            ("Tensei Shitara Ken deshita 2nd Season Part 2", "Tensei Shitara Ken deshita"),
+            ("Magic Knight Rayearth (2026)", "Magic Knight Rayearth"),
+            ("Spy x Family Part 2", "Spy x Family"),
+            ("Demons' Crest", "Demons' Crest"),
+            ("Mob Psycho 100 II", "Mob Psycho 100"),
+        ] {
+            assert_eq!(search_text(title), text);
+        }
+    }
 
     #[test]
     fn real_release_names() {

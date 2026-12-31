@@ -25,7 +25,8 @@ const RETRY_MISSING: u64 = 3 * 24 * 60 * 60;
 const STALE: u64 = 7 * 24 * 60 * 60;
 
 const FIELDS: &str = "id title{romaji english native} synonyms format status description(asHtml:false) episodes season \
-    seasonYear averageScore genres popularity siteUrl bannerImage coverImage{large color}";
+    seasonYear averageScore genres popularity siteUrl bannerImage coverImage{large color} \
+    nextAiringEpisode{episode airingAt}";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +47,9 @@ pub struct Show {
     pub banner: String,
     /// The main colour of the cover, such as `#e4a15d`.
     pub color: String,
+    /// The next episode, and when it airs in seconds since 1970. Not saved, because it is soon out of date.
+    #[serde(skip)]
+    pub next: Option<(u32, u64)>,
     /// Seconds since 1970; 0 for shows saved before these details were kept.
     updated: u64,
     /// Every name it goes by; only needed for matching.
@@ -140,6 +144,7 @@ impl Show {
             poster: text(&v["coverImage"]["large"]).unwrap_or_default(),
             banner: text(&v["bannerImage"]).unwrap_or_default(),
             color: text(&v["coverImage"]["color"]).unwrap_or_default(),
+            next: number(&v["nextAiringEpisode"]["episode"]).zip(v["nextAiringEpisode"]["airingAt"].as_u64()),
             updated: now(),
             names,
             popularity: number(&v["popularity"]).unwrap_or(0),
@@ -249,7 +254,24 @@ impl Client {
         self.ask(&query, json!({ "ids": ids }))
     }
 
+    /// Shows that are on now, 50 at a time from page 1, and whether there are more.
+    pub fn airing(&self, page: u32) -> Result<(Vec<Show>, bool)> {
+        // Without the formats it would list commercials and music videos too.
+        let query = format!(
+            "query($page:Int){{Page(page:$page,perPage:50){{pageInfo{{hasNextPage}} media(status:RELEASING,type:ANIME,\
+             isAdult:false,format_in:[TV,TV_SHORT,ONA],sort:POPULARITY_DESC){{{FIELDS}}}}}}}"
+        );
+        let text = self.send(&query, json!({ "page": page }))?;
+        let answer: Value = serde_json::from_str(&text).context("AniList sent an unreadable answer")?;
+        let more = answer["data"]["Page"]["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+        Ok((parse_answer(&text)?, more))
+    }
+
     fn ask(&self, query: &str, variables: Value) -> Result<Vec<Show>> {
+        parse_answer(&self.send(query, variables)?)
+    }
+
+    fn send(&self, query: &str, variables: Value) -> Result<String> {
         {
             let mut last = self.last.lock().unwrap();
             if let Some(wait) = last.and_then(|t| MIN_GAP.checked_sub(t.elapsed())) {
@@ -265,7 +287,7 @@ impl Client {
             Err(ureq::Error::StatusCode(code)) => bail!("AniList answered with error {code}"),
             Err(e) => return Err(e).context("Could not reach AniList"),
         };
-        parse_answer(&response.body_mut().read_to_string()?)
+        Ok(response.body_mut().read_to_string()?)
     }
 
     pub fn find(&self, guess: &Guess) -> Result<Option<Show>> {
@@ -406,7 +428,7 @@ mod tests {
     use crate::titles::parse;
 
     const ANSWER: &str = r#"{"data":{"Page":{"media":[
-        {"id":1,"title":{"romaji":"Sousou no Frieren","english":"Frieren: Beyond Journey’s End","native":"葬送のフリーレン"},"synonyms":[],"format":"TV","episodes":28,"seasonYear":2023,"siteUrl":"https://anilist.co/anime/1","coverImage":{"large":"https://s4.anilist.co/a.jpg"}},
+        {"id":1,"title":{"romaji":"Sousou no Frieren","english":"Frieren: Beyond Journey’s End","native":"葬送のフリーレン"},"synonyms":[],"format":"TV","episodes":28,"seasonYear":2023,"siteUrl":"https://anilist.co/anime/1","coverImage":{"large":"https://s4.anilist.co/a.jpg"},"nextAiringEpisode":{"episode":5,"airingAt":1800000000}},
         {"id":2,"title":{"romaji":"Sousou no Frieren 2nd Season","english":null,"native":null},"synonyms":[],"format":"TV","episodes":10,"seasonYear":2026,"siteUrl":"javascript:x","coverImage":{"large":null}}]}}}"#;
 
     #[test]
@@ -419,6 +441,7 @@ mod tests {
         let shows = parse_answer(ANSWER).unwrap();
         assert_eq!(shows[0].title(), "Frieren: Beyond Journey’s End");
         assert_eq!(shows[0].facts(), "TV, 2023, 28 episodes");
+        assert_eq!((shows[0].next, shows[1].next), (Some((5, 1_800_000_000)), None));
         assert!(shows[1].page.is_empty(), "only links to AniList are kept");
         assert!(parse_answer(r#"{"errors":[]}"#).is_err());
     }

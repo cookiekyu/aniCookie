@@ -1,3 +1,4 @@
+mod airing;
 mod watch;
 
 use std::cell::Cell;
@@ -15,12 +16,13 @@ use egui_extras::{Column, TableBuilder};
 use crate::anilist::{self, Show, Shows};
 use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
 use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
-use crate::nyaa::{CATEGORIES, Client, FILTERS, Release};
+use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
 use crate::player::{self, Item, Progress};
 use crate::settings::Settings;
 use crate::stream::Server;
 use crate::theme::{self, Button, button, checkbox, colors, column, panel, section};
 use crate::titles;
+use crate::wanted::Wanted;
 
 const ROW: f32 = 34.0;
 const TABLE_ROW: f32 = 42.0;
@@ -28,6 +30,7 @@ const TABLE_ROW: f32 = 42.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Search,
+    Airing,
     Downloads,
     Watch,
     Settings,
@@ -44,7 +47,9 @@ enum SortBy {
 
 /// Results of work done off the window's thread.
 enum Event {
-    Found { request: u64, result: Result<Vec<Release>> },
+    /// `query` is the one that was used, and `page` the same search on the website.
+    Found { request: u64, query: String, page: String, result: Result<Found> },
+    Airing { page: u32, result: Result<(Vec<Show>, bool)> },
     Fetched { hash: String, title: String, paused: bool, save_path: PathBuf, result: Result<Vec<u8>> },
     PickedTorrents(Vec<PathBuf>),
     PickedFolder(PathBuf),
@@ -56,6 +61,14 @@ enum Event {
     Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
     GotPicture { of: (i64, Art), texture: Option<egui::TextureHandle> },
     FixFound { text: String, result: Result<Vec<Show>> },
+}
+
+/// The answer to a search.
+struct Found {
+    releases: Vec<Release>,
+    wanted: Wanted,
+    /// Whether Nyaa may have more than it sent.
+    cut: bool,
 }
 
 /// One show on the Watch page.
@@ -114,6 +127,21 @@ enum Choice {
     ChooseFiles,
 }
 
+/// Season and episode as typed; empty means any.
+#[derive(Default)]
+struct WantedFields {
+    season: String,
+    episode: String,
+    complete: bool,
+}
+
+impl WantedFields {
+    fn read(&self) -> Wanted {
+        let episode = self.episode.parse().ok().filter(|_| !self.complete);
+        Wanted { season: self.season.parse().ok(), episode, complete: self.complete }
+    }
+}
+
 struct Message {
     text: String,
     error: bool,
@@ -132,9 +160,15 @@ pub struct App {
     query: String,
     category: usize,
     filter: usize,
+    wanted: WantedFields,
     request: u64,
     searching: bool,
-    results: Option<Vec<Release>>,
+    /// What was in the search box when the search started.
+    asked: String,
+    results: Option<Found>,
+    /// Where the website shows the results.
+    results_page: String,
+    airing: airing::Airing,
     sort: (SortBy, bool),
     /// Info hashes whose torrent file is being fetched.
     fetching: HashSet<String>,
@@ -210,9 +244,13 @@ impl App {
             query: String::new(),
             category: 0,
             filter: 0,
+            wanted: Default::default(),
             request: 0,
             searching: false,
+            asked: String::new(),
             results: None,
+            results_page: String::new(),
+            airing: Default::default(),
             sort: (SortBy::Date, true),
             fetching: HashSet::new(),
             magnet: String::new(),
@@ -263,12 +301,33 @@ impl App {
     }
 
     fn search(&mut self, ctx: &egui::Context) {
+        self.search_for(ctx, vec![self.query.trim().to_owned()]);
+    }
+
+    /// Tries the queries in turn until one finds something.
+    fn search_for(&mut self, ctx: &egui::Context, queries: Vec<String>) {
         self.request += 1;
         self.searching = true;
+        self.asked = self.query.clone();
         self.message = None;
-        let (request, client, query) = (self.request, self.client.clone(), self.query.trim().to_owned());
+        let (request, client, wanted) = (self.request, self.client.clone(), self.wanted.read());
         let (category, filter) = (CATEGORIES[self.category].0, FILTERS[self.filter].0);
-        self.spawn(ctx, move || Some(Event::Found { request, result: client.search(&query, category, filter) }));
+        self.spawn(ctx, move || {
+            let mut found = None;
+            for query in queries {
+                let page = nyaa::page_url(&wanted.queries(&query)[0], category, filter);
+                let result = find(&client, &query, category, filter, &wanted);
+                let nothing = result.as_ref().is_ok_and(|f| f.releases.is_empty());
+                // If none finds anything, the first one is the best to show.
+                if !nothing || found.is_none() {
+                    found = Some(Event::Found { request, page, query, result });
+                }
+                if !nothing {
+                    break;
+                }
+            }
+            found
+        });
     }
 
     fn fetch(&mut self, ctx: &egui::Context, release: Release, paused: bool) {
@@ -513,10 +572,14 @@ impl App {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 // Ignore answers to searches that were replaced by a newer one.
-                Event::Found { request, result } if request == self.request => {
+                Event::Found { request, query, page, result } if request == self.request => {
                     self.searching = false;
                     match result {
                         Ok(found) => {
+                            if self.query == self.asked {
+                                self.query = query; // unless you typed something else meanwhile
+                            }
+                            self.results_page = page;
                             self.results = Some(found);
                             self.sort_results();
                         }
@@ -524,6 +587,7 @@ impl App {
                     }
                 }
                 Event::Found { .. } => {}
+                Event::Airing { page, result } => self.airing_arrived(page, result),
                 Event::Fetched { hash, title, paused, save_path, result } => {
                     self.fetching.remove(&hash);
                     match result {
@@ -817,8 +881,8 @@ impl App {
 
     fn sort_results(&mut self) {
         let (by, descending) = self.sort;
-        if let Some(results) = &mut self.results {
-            results.sort_by(|a, b| {
+        if let Some(found) = &mut self.results {
+            found.releases.sort_by(|a, b| {
                 let order = match by {
                     SortBy::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
                     SortBy::Size => a.size.cmp(&b.size),
@@ -841,6 +905,7 @@ impl App {
             ui.add_space(30.0);
             for (tab, name) in [
                 (Tab::Search, "Search"),
+                (Tab::Airing, "Airing"),
                 (Tab::Watch, "Watch"),
                 (Tab::Downloads, downloads.as_str()),
                 (Tab::Settings, "Settings"),
@@ -917,24 +982,52 @@ impl App {
                 });
             });
         });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let w = &mut self.wanted;
+            for (name, text, enabled) in [("Season", &mut w.season, true), ("Episode", &mut w.episode, !w.complete)] {
+                let label = ui.label(theme::bold(name, 14.0));
+                let field = theme::field(text).hint_text("Any").desired_width(60.0).char_limit(4);
+                let field = ui.add_enabled(enabled, field).labelled_by(label.id);
+                text.retain(|c| c.is_ascii_digit());
+                go |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(12.0);
+            }
+            checkbox(ui, &mut w.complete, "Complete season").on_hover_text("Only torrents with all episodes of a season");
+        });
         if go {
             self.search(ui.ctx());
         }
         ui.add_space(18.0);
 
-        let Some(results) = &self.results else {
-            ui.weak("Search for something, or leave the box empty to see the newest uploads.");
+        let Some(Found { releases: results, wanted, cut }) = &self.results else {
+            if !self.searching {
+                ui.weak("Search for something, or leave the box empty to see the newest uploads.");
+            }
             return;
         };
         if results.is_empty() {
-            ui.label("Nothing found. Try fewer words, another category or no filter.");
+            ui.label(if wanted.is_any() {
+                "Nothing found. Try fewer words, another category or no filter.".to_owned()
+            } else if wanted.episode.is_some() {
+                format!("Nothing found for {}. Older shows are often only shared as a complete season.", wanted.text())
+            } else {
+                format!("Nothing found for {}. A season that is still airing is not complete yet.", wanted.text())
+            });
+            ui.add(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true));
             return;
         }
         section(ui, "Results");
-        ui.weak(if results.len() >= 75 {
-            "Showing the 75 newest matches, which is all Nyaa's feed provides. Add words to narrow it down.".to_owned()
-        } else {
-            format!("{} found", results.len())
+        ui.horizontal(|ui| {
+            ui.weak(if !wanted.is_any() {
+                let more = if *cut { ". There may be more; add words to narrow it down." } else { "" };
+                format!("{} found for {}{more}", results.len(), wanted.text())
+            } else if *cut {
+                "Showing the 75 newest matches, which is all Nyaa's feed provides. Add words to narrow it down.".to_owned()
+            } else {
+                format!("{} found", results.len())
+            });
+            ui.add(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true));
         });
 
         let known: HashSet<&str> = self.view.torrents.iter().map(|t| t.id.as_str()).collect();
@@ -1339,6 +1432,9 @@ impl eframe::App for App {
             if self.tab == Tab::Watch {
                 return self.watch_tab(ui); // its banners reach the edges
             }
+            if self.tab == Tab::Airing {
+                return self.airing_tab(ui);
+            }
             ui.add_space(28.0);
             column(ui, |ui| match self.tab {
                 Tab::Search => self.search_tab(ui),
@@ -1351,6 +1447,19 @@ impl eframe::App for App {
         self.fix_dialog(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
+}
+
+/// Runs the searches for what is wanted and keeps what fits.
+fn find(client: &Client, query: &str, category: &str, filter: &str, wanted: &Wanted) -> Result<Found> {
+    let mut found = Found { releases: Vec::new(), wanted: wanted.clone(), cut: false };
+    let mut seen = HashSet::new();
+    for q in wanted.queries(query) {
+        let releases = client.search(&q, category, filter)?;
+        found.cut |= releases.len() >= 75;
+        let fits = |r: &Release| wanted.is_any() || wanted.fits(&r.title, query);
+        found.releases.extend(releases.into_iter().filter(|r| fits(r) && seen.insert(r.info_hash.clone())));
+    }
+    Ok(found)
 }
 
 fn settings_group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
@@ -1425,9 +1534,15 @@ fn stream_page(torrent: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    /// Windows' software renderer can crash when several tests draw at once, so they take turns.
+    pub(crate) fn drawing() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn formats_numbers() {
@@ -1518,11 +1633,53 @@ mod tests {
         assert!(app.library.streams().next().is_none());
     }
 
+    /// Uses the real site, and saves pictures to `target/screenshots`.
+    #[test]
+    #[ignore = "needs the network and a graphics driver"]
+    fn live_search_for_an_episode_and_a_season() {
+        let _turn = drawing();
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = Settings { download_dir: tmp.path().join("files"), port_forwarding: false, port: 26885, ..Default::default() };
+        settings.save(&tmp.path().join("settings.json")).unwrap();
+        let mut h = Harness::builder()
+            .with_size([1280.0, 800.0])
+            .with_theme(egui::Theme::Dark)
+            .allow_missing_glyphs() // titles can be in any script
+            .build_eframe(|cc| App::new(&cc.egui_ctx, tmp.path()).unwrap());
+        let mut search = |season: &str, episode: &str, complete: bool, picture: &str| {
+            let app = h.state_mut();
+            app.query = "Sousou no Frieren".into();
+            app.wanted = WantedFields { season: season.into(), episode: episode.into(), complete };
+            app.results = None;
+            let ctx = h.ctx.clone();
+            h.state_mut().search(&ctx);
+            for _ in 0..300 {
+                h.step();
+                if h.state().results.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            h.run_steps(3);
+            h.render().unwrap().save(out.join(picture)).unwrap();
+            let found = h.state().results.as_ref().expect("no answer");
+            found.releases.iter().map(|r| r.title.clone()).collect::<Vec<_>>()
+        };
+        let one = search("2", "5", false, "16-episode.png");
+        assert!(one.len() > 10 && one.iter().any(|t| t.contains("S02E05")) && one.iter().any(|t| t.contains("- 05")), "{one:#?}");
+        let whole = search("1", "", true, "17-complete.png");
+        println!("{one:#?}\n{whole:#?}");
+        assert!(whole.len() > 20 && whole.iter().any(|t| t.contains("01 ~ 28")) && whole.iter().all(|t| !t.contains("S01E")), "{whole:#?}");
+    }
+
     /// Saves pictures of each page to `target/screenshots`, using a real search.
     /// `cargo test screenshots -- --ignored`
     #[test]
     #[ignore = "needs the network and a graphics driver"]
     fn screenshots() {
+        let _turn = drawing();
         let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
         std::fs::create_dir_all(&out).unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -1531,6 +1688,7 @@ mod tests {
         let mut h = Harness::builder()
             .with_size([1280.0, 800.0])
             .with_theme(egui::Theme::Dark)
+            .allow_missing_glyphs() // titles can be in any script
             .with_step_dt(1.0 / 60.0) // as on a real screen, so animations can be seen
             .build_eframe(|cc| App::new(&cc.egui_ctx, tmp.path()).unwrap());
         fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {

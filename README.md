@@ -18,6 +18,12 @@ cargo run --release
 
 The finished program is `target\release\nyaa-downloader.exe`.
 
+## Airing shows
+
+The Airing page lists the anime that is on now, from [AniList](https://anilist.co),
+with the time until the next episode. **Find on Nyaa** searches for the show and
+opens the Search page, where **Open on nyaa.si** shows the same results in your browser.
+
 ## Streaming
 
 **Stream** on a search result plays a video in [mpv](https://mpv.io) while it
@@ -51,6 +57,8 @@ names, because renaming them would break seeding. Turn it off under Settings.
 
 ## Good to know
 
+- Season, Episode and **Complete season** on the Search page go by how releases are
+  named, so an oddly named one can be missed. A name without a season counts as season 1.
 - Search shows the 75 newest matches. Nyaa's feed has no paging or sorting, so
   column sorting applies to those 75.
 - Downloads and seeding stop when the window closes, and continue the next time it opens.
@@ -69,9 +77,11 @@ names, because renaming them would break seeding. Turn it off under Settings.
 | `src/player.rs` | Runs mpv and follows its progress |
 | `src/stream.rs` | Local video server that feeds mpv during a download |
 | `src/titles.rs` | Reads show, season and episode from file names |
+| `src/wanted.rs` | Finds a season, an episode or a complete season |
 | `src/theme.rs` | Colours, fonts and cover cards, after AniList |
+| `src/app/airing.rs` | The Airing page |
 | `src/app/watch.rs` | The Watch page and the page of each show |
-| `src/anilist.rs` | Names and posters from AniList |
+| `src/anilist.rs` | Names, posters and airing shows from AniList |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |
 | `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |

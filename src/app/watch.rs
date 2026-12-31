@@ -221,7 +221,7 @@ impl App {
         });
     }
 
-    fn cards(&self, ui: &mut Ui, count: usize, mut add: impl FnMut(&mut Ui, usize, f32)) {
+    pub(super) fn cards(&self, ui: &mut Ui, count: usize, mut add: impl FnMut(&mut Ui, usize, f32)) {
         let (per_row, width) = grid(ui.available_width());
         for start in (0..count).step_by(per_row) {
             ui.horizontal_top(|ui| {

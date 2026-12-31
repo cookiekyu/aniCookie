@@ -123,7 +123,7 @@ fn visuals(theme: Theme, c: &Colors) -> Visuals {
     v
 }
 
-/// Segoe UI from Windows, then its fonts for Japanese, Chinese and Korean, which many titles need.
+/// Segoe UI from Windows, then its fonts for Japanese, Chinese, Korean, Hindi, Thai and symbols, which many titles need.
 fn fonts() -> FontDefinitions {
     let folder = PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts");
     let mut fonts = FontDefinitions::default();
@@ -133,7 +133,7 @@ fn fonts() -> FontDefinitions {
         Some(file.to_owned())
     };
     let (regular, semibold) = (add("segoeui.ttf"), add("seguisb.ttf"));
-    let asian: Vec<String> = ["YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf"].into_iter().filter_map(add).collect();
+    let asian: Vec<String> = ["YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "Nirmala.ttc", "LeelawUI.ttf", "seguisym.ttf"].into_iter().filter_map(add).collect();
     let mut normal = fonts.families.remove(&FontFamily::Proportional).unwrap_or_default();
     normal.extend(asian.iter().cloned());
     let with = |first: Option<String>| first.into_iter().chain(normal.iter().cloned()).collect::<Vec<_>>();
@@ -399,7 +399,7 @@ impl Card<'_> {
     pub fn show(self, ui: &mut Ui, width: f32) -> CardClicks {
         let c = colors(ui);
         let height = (width * 1.42).round();
-        let (rect, response) = ui.allocate_exact_size(vec2(width, height + 62.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height + 66.0), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.title));
         let cover = Rect::from_min_size(rect.min, vec2(width, height));
         let lit = response.contains_pointer() || response.has_focus();

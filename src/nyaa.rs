@@ -42,6 +42,18 @@ pub const CATEGORIES: &[(&str, &str)] = &[
 
 pub const FILTERS: &[(&str, &str)] = &[("0", "No filter"), ("1", "No remakes"), ("2", "Trusted only")];
 
+/// The same search on the website.
+pub fn page_url(query: &str, category: &str, filter: &str) -> String {
+    let mut text = String::new();
+    for b in query.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => text.push(b.into()),
+            _ => text += &format!("%{b:02X}"),
+        }
+    }
+    format!("{SITE}?f={filter}&c={category}&q={text}")
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Release {
     pub title: String,
@@ -197,6 +209,11 @@ fn parse_date(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_to_the_same_search() {
+        assert_eq!(page_url("Demons' 100% é", "1_0", "0"), "https://nyaa.si/?f=0&c=1_0&q=Demons%27%20100%25%20%C3%A9");
+    }
 
     const FEED: &str = r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel>
         <title>Nyaa - &#34;x&#34;</title><link>https://nyaa.si/</link>
