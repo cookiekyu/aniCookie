@@ -50,8 +50,12 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, bold_family()))
 }
 
+/// Points the page moves per notch of the mouse wheel: 10% more than egui's own 40.
+const NOTCH: f32 = 44.0;
+
 /// Call once at the start.
 pub fn apply(ctx: &egui::Context, id: &str) {
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = NOTCH);
     ctx.set_fonts(fonts());
     choose(ctx, id);
     ctx.all_styles_mut(|s| {
@@ -123,6 +127,11 @@ fn fonts() -> FontDefinitions {
 
 /// A raised block. Fields inside it are darker than it is, as they are lighter than the page elsewhere.
 pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.next_auto_id();
+    rise(ui, id, 0.0, |ui| still_panel(ui, add))
+}
+
+fn still_panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let c = colors(ui);
     Frame::new()
         .fill(c.panel)
@@ -259,6 +268,53 @@ fn moved<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> (R, TSTransform)) -> R {
             }
         });
     }
+    result
+}
+
+/// How far below its place something starts to rise, and for how many seconds it does.
+const RISE: f32 = 56.0;
+const RISE_TIME: f64 = 0.45;
+
+/// Lets what `add` draws rise into its place and fade in, once it is scrolled into view from below.
+pub fn rise<R>(ui: &mut Ui, id: egui::Id, delay: f64, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = id.with("rise");
+    let now = ui.input(|i| i.time);
+    let clip = ui.clip_rect();
+    // When it came into view; it has not while it is below.
+    let came = if ui.cursor().top() >= clip.bottom() {
+        f64::INFINITY
+    } else {
+        match ui.data(|d| d.get_temp::<f64>(id)) {
+            Some(f64::INFINITY) => now + delay,
+            Some(came) => came,
+            None => f64::NEG_INFINITY, // there when the page opened
+        }
+    };
+    ui.data_mut(|d| d.insert_temp(id, came));
+    let t = ((now - came) / RISE_TIME).clamp(0.0, 1.0) as f32;
+    if t >= 1.0 || came == f64::INFINITY {
+        return add(ui);
+    }
+    ui.ctx().request_repaint();
+    let t = egui::emath::easing::cubic_out(t);
+    let by = vec2(0.0, RISE * (1.0 - t));
+    let opacity = ui.opacity();
+    let layer = ui.layer_id();
+    let next = |ui: &Ui| ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let start = next(ui);
+    ui.set_opacity(opacity * t);
+    let result = add(ui);
+    ui.set_opacity(opacity);
+    let end = next(ui);
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in start..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                s.transform_after_tessellation = TSTransform::from_translation(by) * s.transform_after_tessellation;
+                s.clip_rect = s.clip_rect.translate(by).intersect(clip); // or it would cut itself off
+            });
+        }
+    });
     result
 }
 
@@ -400,8 +456,12 @@ fn edge(painter: &egui::Painter, rect: Rect, color: Color32, lit: f32, bounce: f
 
 /// A block that lights up under the pointer, with a coloured edge. What is in it moves aside a little.
 pub fn row<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let c = colors(ui);
     let id = ui.next_auto_id();
+    rise(ui, id, 0.0, |ui| still_row(ui, id, margin, add))
+}
+
+fn still_row<R>(ui: &mut Ui, id: egui::Id, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let c = colors(ui);
     hover(ui, id, |ui, Motion { lit, bounce }| {
         let fill = c.panel.lerp_to_gamma(c.raised, 0.55 * lit);
         let shown = Frame::new().fill(fill).corner_radius(4).inner_margin(margin).show(ui, |ui| {
@@ -697,6 +757,62 @@ fn wrapped(painter: &egui::Painter, text: &str, size: f32, color: Color32, rect:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_scrolled_into_view_rises() {
+        let mut h = egui_kittest::Harness::builder().with_size([400.0, 400.0]).with_step_dt(1.0 / 60.0).build_ui_state(
+            |ui, (offset, moving): &mut (f32, bool)| {
+                let area = egui::ScrollArea::vertical().auto_shrink(false).vertical_scroll_offset(*offset);
+                area.show(ui, |ui| {
+                    ui.add_space(500.0);
+                    let id = ui.next_auto_id();
+                    rise(ui, id, 0.0, |ui| {
+                        *moving = ui.opacity() < 1.0;
+                        ui.label("Row");
+                    });
+                    ui.add_space(1000.0);
+                });
+            },
+            (0.0, false),
+        );
+        h.run_steps(3);
+        assert!(!h.state().1, "still below");
+        h.state_mut().0 = 200.0;
+        h.step();
+        assert!(h.state().1, "from the first frame, or it would flash");
+        h.run_steps(40);
+        assert!(!h.state().1, "in its place");
+        h.state_mut().0 = 600.0;
+        h.run_steps(3);
+        h.state_mut().0 = 300.0;
+        h.run_steps(2);
+        assert!(!h.state().1, "not when scrolling up");
+    }
+
+    #[test]
+    fn a_notch_of_the_wheel_moves_ten_percent_further() {
+        let mut h = egui_kittest::Harness::builder().with_size([400.0, 400.0]).build_ui_state(
+            |ui, at: &mut f32| {
+                apply(ui.ctx(), "auto");
+                let area = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| ui.allocate_space(vec2(100.0, 5000.0)));
+                *at = area.state.clamped_offset().y;
+            },
+            0.0,
+        );
+        h.run_steps(2);
+        for (notches, place) in [(-3.0, 132.0), (1.0, 88.0)] {
+            h.event(egui::Event::PointerMoved(pos2(200.0, 200.0)));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                source: egui::MouseWheelSource::Unknown,
+                delta: vec2(0.0, notches),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            });
+            h.run_steps(60);
+            assert!((*h.state() - place).abs() < 1.0, "{} instead of {place}", h.state());
+        }
+    }
 
     #[test]
     fn springs_go_a_little_too_far_and_settle() {

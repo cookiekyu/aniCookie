@@ -259,7 +259,8 @@ impl App {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::GAP;
                 for i in start..count.min(start + per_row) {
-                    add(ui, i, width);
+                    let id = ui.scope_id().with(("card", i));
+                    theme::rise(ui, id, 0.05 * (i - start) as f64, |ui| add(ui, i, width));
                 }
             });
             ui.add_space(6.0);
