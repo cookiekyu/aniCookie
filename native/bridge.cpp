@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <thread>
 #include <iterator>
 #include <stdexcept>
 #include <vector>
@@ -68,6 +69,8 @@ lt::settings_pack make_settings(EngineConfig const& cfg) {
     p.set_bool(lt::settings_pack::enable_upnp, cfg.port_forwarding);
     p.set_bool(lt::settings_pack::enable_natpmp, cfg.port_forwarding);
     p.set_int(lt::settings_pack::stop_tracker_timeout, 2);
+    // The default of 60 would stall the next episode when only a few people share it.
+    p.set_int(lt::settings_pack::min_reconnect_time, 10);
     return p;
 }
 
@@ -201,6 +204,34 @@ void Engine::start_stream(rust::Str id, std::int32_t index) {
     save(h, lt::torrent_handle::save_info_dict);
 }
 
+void Engine::discard_file(rust::Str id, std::int32_t index) {
+    auto const h = find(id);
+    auto const info = h.torrent_file();
+    if (!info || index < 0 || index >= info->layout().num_files())
+        throw std::runtime_error("That video is not in the torrent");
+    auto const s = h.status(lt::torrent_handle::query_save_path);
+    lt::add_torrent_params params;
+    params.ti = info;
+    params.added_time = s.added_time;
+    params.file_priorities = h.get_file_priorities();
+    params.file_priorities.resize(static_cast<std::size_t>(info->layout().num_files()), lt::default_priority);
+    params.file_priorities[static_cast<std::size_t>(index)] = lt::dont_download;
+
+    // libtorrent cannot forget part of a torrent. Take it out, delete the file and put it back;
+    // the files that remain are checked when the torrent is next started.
+    m_session->remove_torrent(h);
+    m_keep_seeding.erase(str(id));
+    auto const file = fs::u8path(info->layout().file_path(lt::file_index_t{index}, s.save_path));
+    std::error_code ec;
+    for (auto const deadline = clock::now() + std::chrono::seconds(3);;) {
+        fs::remove(file, ec);
+        if (!ec || clock::now() > deadline) break; // it stays locked until libtorrent lets go
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    add(std::move(params), s.save_path, true);
+    if (ec) throw std::runtime_error("Could not delete the watched video: " + ec.message());
+}
+
 FileSpan Engine::file_span(rust::Str id, std::int32_t index) const {
     auto const info = find(id).torrent_file();
     if (!info || index < 0 || index >= info->layout().num_files())
@@ -299,6 +330,15 @@ void Engine::poll() {
             save(md->handle, lt::torrent_handle::save_info_dict);
         } else if (auto const* fin = lt::alert_cast<lt::torrent_finished_alert>(a)) {
             save(fin->handle, lt::torrent_handle::save_info_dict);
+        } else if (auto const* fp = lt::alert_cast<lt::file_prio_alert>(a)) {
+            // Once a torrent finishes, libtorrent 2.1.3 stops counting seeds as worth connecting to,
+            // and does not count again when another file is wanted, so it would wait forever.
+            // Changing this setting makes it count, and the next line makes it act on that.
+            m_failcount = m_failcount == 3 ? 4 : 3;
+            lt::settings_pack p;
+            p.set_int(lt::settings_pack::max_failcount, m_failcount);
+            m_session->apply_settings(std::move(p));
+            if (fp->handle.is_valid()) fp->handle.set_max_connections(100000 + m_failcount); // no limit of its own
         } else if (lt::alert_cast<lt::torrent_error_alert>(a)
             || lt::alert_cast<lt::file_error_alert>(a)
             || lt::alert_cast<lt::torrent_delete_failed_alert>(a)

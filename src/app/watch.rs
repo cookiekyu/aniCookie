@@ -9,16 +9,20 @@ enum Act {
     Open(String),
     Back,
     Play(Vec<PathBuf>),
-    Stream(PathBuf),
+    Stream(Video),
     Mark(PathBuf, bool),
     Delete(String),
+    /// One episode of a stream.
+    DeleteEpisode(Video),
     Fix(Fix),
 }
 
 impl Shelf {
-    /// The first video that is not watched yet, or the first one.
-    fn next(&self) -> usize {
-        self.videos.iter().position(|(v, _)| !v.watched).unwrap_or(0)
+    /// The first video from the latest one on that is not watched yet, or the first one.
+    pub(super) fn next(&self) -> usize {
+        let from = self.latest.unwrap_or(0);
+        let unwatched = |i: &usize| !self.videos[*i].0.watched;
+        (from..self.videos.len()).chain(0..from).find(unwatched).unwrap_or(0)
     }
 
     fn left(&self) -> usize {
@@ -60,17 +64,29 @@ fn played(v: &Video) -> f32 {
 impl App {
     /// Describes one stream the way downloaded shows are described.
     pub(super) fn stream_shelf(&self, t: &TorrentStatus) -> Shelf {
-        let video = self.library.streams().find(|v| v.stream.as_ref().is_some_and(|s| s.torrent == t.id));
+        let latest = self.library.streams().find(|v| v.stream.as_ref().is_some_and(|s| s.torrent == t.id));
+        let mut videos: Vec<_> = self.stream_videos(t).into_iter().map(|v| (titles::guess(&v).episode, v)).collect();
+        if videos.is_empty() {
+            videos.extend(latest.map(|v| (titles::guess(v).episode, v.clone())));
+        }
+        let video = latest.or(videos.first().map(|(_, v)| v));
         let guess = video.map(titles::guess).unwrap_or_default();
         let key = guess.key();
         let show = key.as_deref().filter(|_| self.settings.anilist).and_then(|k| self.shows.get(k)).cloned();
-        let title = show.as_ref().map_or_else(|| video.map_or_else(|| t.name.clone(), Video::name), |s| s.title().to_owned());
+        let single = video.filter(|_| videos.len() == 1).map(Video::name);
+        let title = show.as_ref().map_or_else(|| single.unwrap_or_else(|| t.name.clone()), |s| s.title().to_owned());
+        let latest = latest.map(|v| v.path.clone());
+        let mut videos: Vec<_> = videos.into_iter().map(|(n, v)| (v, n)).collect();
+        if show.is_some() {
+            by_episode(&mut videos);
+        }
         Shelf {
             id: stream_page(&t.id),
             title,
             show,
             keys: key.into_iter().collect(),
-            videos: video.map(|v| (v.clone(), guess.episode)).into_iter().collect(),
+            latest: videos.iter().position(|(v, _)| Some(&v.path) == latest.as_ref()),
+            videos,
         }
     }
 
@@ -103,11 +119,12 @@ impl App {
             Some(Act::Open(id)) => self.open = Some(id),
             Some(Act::Back) => self.open = None,
             Some(Act::Play(paths)) => self.play(&ctx, &paths),
-            Some(Act::Stream(path)) => self.play_stream(&ctx, &path),
+            Some(Act::Stream(video)) => self.stream_video(&ctx, video),
             Some(Act::Delete(id)) => {
                 self.open = None;
                 self.delete_stream(&id);
             }
+            Some(Act::DeleteEpisode(video)) => self.delete_episode(&video),
             Some(Act::Mark(path, watched)) => {
                 self.library.set_watched(&path, watched);
                 self.library_changed();
@@ -135,17 +152,18 @@ impl App {
             });
             ui.add_space(6.0);
             self.cards(ui, streams.len(), |ui, i, width| {
-                let (shelf, t) = &streams[i];
-                let playing = shelf.videos.iter().any(|(v, _)| self.playing.contains(&v.path));
-                let mut note = shelf.videos.first().map(|(v, n)| video_name(shelf, v, *n)).unwrap_or_default();
-                if t.progress < 1.0 {
-                    note += &format!(", {} loaded", percent(t.progress));
+                let (shelf, _) = &streams[i];
+                let playing = self.busy(shelf);
+                let next = shelf.videos.get(shelf.next());
+                let mut note = next.map(|(v, n)| video_name(shelf, v, *n)).unwrap_or_default();
+                if let Some(loaded) = next.map(|(v, _)| self.loaded(v)).filter(|l| *l > 0.0 && *l < 1.0) {
+                    note += &format!(", {} loaded", percent(loaded));
                 }
                 let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), playing, width);
                 if clicks.play
-                    && let Some((v, _)) = shelf.videos.first()
+                    && let Some((v, _)) = next
                 {
-                    *act = Some(Act::Stream(v.path.clone()));
+                    *act = Some(Act::Stream(v.clone()));
                 } else if clicks.open {
                     *act = Some(Act::Open(shelf.id.clone()));
                 }
@@ -173,7 +191,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut hide = self.hide_watched.get();
-                if ui.checkbox(&mut hide, "Hide watched").changed() {
+                if checkbox(ui, &mut hide, "Hide watched").changed() {
                     self.hide_watched.set(hide);
                 }
             });
@@ -249,7 +267,7 @@ impl App {
         }
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(28.0, 16.0))));
         let back = Button::new(RichText::new("← Library").color(Color32::WHITE)).fill(Color32::from_black_alpha(170));
-        let escape = ui.input(|i| i.key_pressed(Key::Escape)) && self.fix.is_none() && !self.picking;
+        let escape = ui.input(|i| i.key_pressed(Key::Escape)) && self.fix.is_none() && self.pack.is_none();
         if corner.add(back).clicked() || escape {
             *act = Some(Act::Back);
         }
@@ -310,7 +328,16 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    if let Some(t) = stream {
+                    if let Some(t) = stream.filter(|_| shelf.videos.len() > 1) {
+                        section(ui, "Episodes");
+                        if !t.error.is_empty() {
+                            ui.colored_label(ui.visuals().error_fg_color, &t.error);
+                        }
+                        ui.weak("Each episode downloads when you play it, and is deleted when you finish watching it.");
+                        for i in 0..shelf.videos.len() {
+                            self.stream_episode(ui, shelf, i, t, act);
+                        }
+                    } else if let Some(t) = stream {
                         section(ui, "Stream");
                         panel(ui, |ui| self.stream_status(ui, shelf, t));
                     } else {
@@ -334,14 +361,53 @@ impl App {
             }
             return;
         };
-        let playing = self.playing.contains(&v.path);
+        let playing = self.busy(shelf);
         let text = if playing { "Playing".into() } else { shelf.play_text() };
         if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, theme::primary(text)).clicked()).inner {
-            *act = Some(Act::Stream(v.path.clone()));
+            *act = Some(Act::Stream(v.clone()));
         }
         ui.add_space(8.0);
         if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, Button::new("Delete")).clicked()).inner {
             *act = Some(Act::Delete(t.id.clone()));
+        }
+    }
+
+    fn busy(&self, shelf: &Shelf) -> bool {
+        shelf.videos.iter().any(|(v, _)| self.playing.contains(&v.path))
+    }
+
+    fn stream_episode(&self, ui: &mut Ui, shelf: &Shelf, index: usize, t: &TorrentStatus, act: &mut Option<Act>) {
+        let v = &shelf.videos[index].0;
+        let playing = self.playing.contains(&v.path);
+        let loaded = self.loaded(v);
+        let note = if v.watched && !playing {
+            "Watched".into()
+        } else if playing && loaded < 1.0 {
+            format!("{} loaded, {}", percent(loaded), rate(t.down_rate.into()))
+        } else if loaded > 0.0 && v.resume_at().is_some() || playing {
+            format!("{} loaded", percent(loaded))
+        } else {
+            String::new()
+        };
+        let text = if playing { "Playing".into() } else { episode_button(v) };
+        let free = !self.busy(shelf);
+        let started = !v.watched && self.library.get(&v.path).is_some();
+        let mut delete = false;
+        if episode_row(ui, shelf, index, text, free, |ui| {
+            // Keeps its place when there is nothing to delete, so the columns line up.
+            ui.scope(|ui| {
+                if !started {
+                    ui.set_invisible();
+                }
+                let button = Button::new("Delete").min_size(vec2(72.0, 32.0));
+                delete = ui.add_enabled(free, button).on_hover_text("Delete this episode's file and forget your place").clicked();
+            });
+            ui.add_sized([170.0, 32.0], egui::Label::new(RichText::new(note).weak()));
+        }) {
+            *act = Some(Act::Stream(v.clone()));
+        }
+        if delete {
+            *act = Some(Act::DeleteEpisode(v.clone()));
         }
     }
 
@@ -385,24 +451,34 @@ impl App {
 }
 
 fn episode(ui: &mut Ui, shelf: &Shelf, index: usize, act: &mut Option<Act>) {
+    let v = &shelf.videos[index].0;
+    let mut watched = v.watched;
+    if episode_row(ui, shelf, index, episode_button(v), true, |ui| _ = checkbox(ui, &mut watched, "Watched")) {
+        *act = Some(shelf.play_from(index));
+    }
+    if watched != v.watched {
+        *act = Some(Act::Mark(v.path.clone(), watched));
+    }
+}
+
+fn episode_button(v: &Video) -> String {
+    match v.resume_at() {
+        Some(at) => format!("Resume {}", clock(at)),
+        None if v.watched => "Play again".into(),
+        None => "Play".into(),
+    }
+}
+
+/// Returns whether its button was pressed. `end` goes on the far right.
+fn episode_row(ui: &mut Ui, shelf: &Shelf, index: usize, button: String, enabled: bool, end: impl FnOnce(&mut Ui)) -> bool {
     let (v, number) = &shelf.videos[index];
     let c = theme::colors(ui);
-    egui::Frame::new().fill(c.panel).corner_radius(4).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+    theme::row(ui, egui::Margin::symmetric(14, 8), |ui| {
         ui.visuals_mut().extreme_bg_color = c.background;
         ui.horizontal(|ui| {
-            let text = match v.resume_at() {
-                Some(at) => format!("Resume {}", clock(at)),
-                None if v.watched => "Play again".into(),
-                None => "Play".into(),
-            };
-            if ui.add(Button::new(text).min_size(vec2(116.0, 32.0))).clicked() {
-                *act = Some(shelf.play_from(index));
-            }
+            let pressed = ui.add_enabled(enabled, Button::new(button).min_size(vec2(116.0, 32.0))).clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut watched = v.watched;
-                if ui.checkbox(&mut watched, "Watched").changed() {
-                    *act = Some(Act::Mark(v.path.clone(), watched));
-                }
+                end(ui);
                 ui.add_sized([80.0, 32.0], egui::Label::new(RichText::new(size(v.size as i64)).weak()));
                 ui.add(ProgressBar::new(played(v)).desired_width(90.0).desired_height(6.0));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -411,7 +487,16 @@ fn episode(ui: &mut Ui, shelf: &Shelf, index: usize, act: &mut Option<Act>) {
                     ui.add(egui::Label::new(name).truncate()).on_hover_text(v.name());
                 });
             });
-        });
+            pressed
+        })
+        .inner
+    })
+}
+
+/// Files without a number, such as extras, go last.
+pub(super) fn by_episode(videos: &mut [(Video, Option<u32>)]) {
+    videos.sort_by(|(a, x), (b, y)| {
+        x.unwrap_or(u32::MAX).cmp(&y.unwrap_or(u32::MAX)).then_with(|| natural(&a.name(), &b.name()))
     });
 }
 

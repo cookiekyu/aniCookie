@@ -181,8 +181,134 @@ pub fn section(ui: &mut Ui, title: &str) -> Response {
     ui.label(bold(title.to_uppercase(), 15.0).color(colors(ui).text))
 }
 
-pub fn primary(text: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(DARK.accent)
+pub fn primary(text: impl Into<String>) -> Button<'static> {
+    Button::new(RichText::new(text).color(Color32::WHITE)).fill(DARK.accent)
+}
+
+/// Seconds for a hover effect to fade in or out.
+const FADE: f32 = 0.14;
+
+/// Moves smoothly between 0 and 1 as `on` changes.
+fn fade(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
+    egui::emath::easing::cubic_out(ctx.animate_bool_with_time(id, on, FADE))
+}
+
+/// Like `fade`, for things that only know whether the pointer is on them once they are drawn.
+/// `draw` gets the current value and returns whether the pointer is there.
+fn hover<R>(ui: &mut Ui, id: egui::Id, draw: impl FnOnce(&mut Ui, f32) -> (R, bool)) -> R {
+    let seen = id.with("hovered");
+    let before = ui.data(|d| d.get_temp::<bool>(seen)).unwrap_or(false);
+    let t = fade(ui.ctx(), id.with("fade"), before);
+    let (result, now) = draw(ui, t);
+    if now != before {
+        ui.data_mut(|d| d.insert_temp(seen, now));
+        ui.ctx().request_repaint();
+    }
+    result
+}
+
+/// Draws a standard control whose hover colours fade instead of switching.
+pub fn soft(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui, f32) -> Response) -> Response {
+    hover(ui, id, |ui, t| {
+        let style = ui.style().clone();
+        let w = &mut ui.visuals_mut().widgets;
+        let (from, to) = (w.inactive, w.hovered);
+        let mut now = to;
+        now.bg_fill = from.bg_fill.lerp_to_gamma(to.bg_fill, t);
+        now.weak_bg_fill = from.weak_bg_fill.lerp_to_gamma(to.weak_bg_fill, t);
+        now.fg_stroke.color = from.fg_stroke.color.lerp_to_gamma(to.fg_stroke.color, t);
+        now.bg_stroke = if t > 0.0 { Stroke::new(1.0, to.bg_stroke.color.gamma_multiply(t)) } else { Stroke::NONE };
+        (w.inactive, w.hovered) = (now, now);
+        let response = add(ui, t);
+        ui.set_style(style);
+        let hovered = response.hovered();
+        (response, hovered)
+    })
+}
+
+/// egui's button with a soft hover effect.
+pub struct Button<'a> {
+    button: egui::Button<'a>,
+    fill: Option<Color32>,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(content: impl egui::IntoAtoms<'a>) -> Self {
+        Self { button: egui::Button::new(content), fill: None }
+    }
+
+    pub fn fill(mut self, color: Color32) -> Self {
+        self.fill = Some(color);
+        self
+    }
+
+    pub fn min_size(mut self, size: Vec2) -> Self {
+        self.button = self.button.min_size(size);
+        self
+    }
+
+    pub fn truncate(mut self) -> Self {
+        self.button = self.button.truncate();
+        self
+    }
+
+    pub fn frame(mut self, frame: bool) -> Self {
+        self.button = self.button.frame(frame);
+        self
+    }
+}
+
+impl egui::Widget for Button<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let id = ui.next_auto_id();
+        soft(ui, id, |ui, t| {
+            let button = match self.fill {
+                Some(color) => self.button.fill(color.lerp_to_gamma(DARK.link, 0.35 * t)),
+                None => self.button,
+            };
+            ui.add(button)
+        })
+    }
+}
+
+pub fn button(ui: &mut Ui, text: &str) -> Response {
+    ui.add(Button::new(text))
+}
+
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, text: &str) -> Response {
+    let id = ui.next_auto_id();
+    soft(ui, id, |ui, _| ui.checkbox(checked, text))
+}
+
+/// Lights up a table row under the pointer. Call it first in the row's first cell, with the
+/// width of the table; the table's own stripes must be off, because they would cover it.
+pub fn table_row(ui: &mut Ui, x: egui::Rangef, index: usize) {
+    let c = colors(ui);
+    let gap = ui.spacing().item_spacing.y / 2.0;
+    let rect = Rect::from_x_y_ranges(x.expand(8.0), ui.max_rect().y_range().expand(gap));
+    let visible = Rect::from_x_y_ranges(rect.x_range(), ui.clip_rect().y_range()).intersect(rect);
+    let on = ui.is_enabled() && ui.ctx().rect_contains_pointer(ui.layer_id(), visible);
+    let t = fade(ui.ctx(), ui.scope_id().with(("row", index)), on);
+    let stripe = if index.is_multiple_of(2) { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
+    let painter = egui::Painter::new(ui.ctx().clone(), ui.layer_id(), visible);
+    painter.rect_filled(rect, 4, stripe);
+    painter.rect_filled(rect, 4, c.link.gamma_multiply(0.09 * t));
+}
+
+/// A block that lights up under the pointer, with a coloured edge.
+pub fn row<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let c = colors(ui);
+    let id = ui.next_auto_id();
+    hover(ui, id, |ui, t| {
+        let fill = c.panel.lerp_to_gamma(c.raised, 0.55 * t);
+        let shown = Frame::new().fill(fill).corner_radius(4).inner_margin(margin).show(ui, add);
+        let rect = shown.response.rect;
+        if t > 0.0 {
+            let edge = Rect::from_center_size(rect.left_center() + vec2(1.5, 0.0), vec2(3.0, rect.height() * t));
+            ui.painter().rect_filled(edge, 1, c.link.gamma_multiply(t));
+        }
+        (shown.inner, ui.rect_contains_pointer(rect))
+    })
 }
 
 pub fn field(text: &mut String) -> egui::TextEdit<'_> {
@@ -190,14 +316,18 @@ pub fn field(text: &mut String) -> egui::TextEdit<'_> {
 }
 
 pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
-    let color = if active { NAV_ACTIVE } else { NAV_TEXT };
+    let color = NAV_TEXT;
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(14.0, bold_family()), color);
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, ui.available_height()), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
-    let color = if response.hovered() || response.has_focus() { NAV_ACTIVE } else { color };
+    let lit = fade(ui.ctx(), response.id.with("lit"), response.hovered() || response.has_focus());
+    let line = fade(ui.ctx(), response.id.with("line"), active || response.has_focus());
+    let color = color.lerp_to_gamma(NAV_ACTIVE, lit.max(line));
     ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
-    if active || response.has_focus() {
-        let line = Rect::from_min_max(pos2(rect.left() + 14.0, rect.bottom() - 3.0), rect.right_bottom() - vec2(14.0, 0.0));
+    // Grows from the middle: part of the way when pointed at, fully for the open page.
+    let width = (rect.width() - 28.0) * line.max(0.5 * lit);
+    if width > 0.0 {
+        let line = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 1.5), vec2(width, 3.0));
         ui.painter().rect_filled(line, 0, NAV_LINE);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -205,9 +335,13 @@ pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
 
 /// Paints a picture so that it fills `rect`, cutting off what does not fit.
 pub fn cover_fit(painter: &egui::Painter, texture: &egui::TextureHandle, rect: Rect, radius: u8) {
+    cover_zoom(painter, texture, rect, radius, 1.0);
+}
+
+fn cover_zoom(painter: &egui::Painter, texture: &egui::TextureHandle, rect: Rect, radius: u8, zoom: f32) {
     let size = texture.resolution_vec2();
     let scale = (rect.width() / size.x).max(rect.height() / size.y);
-    let shown = rect.size() / (size * scale);
+    let shown = rect.size() / (size * scale * zoom);
     let uv = Rect::from_center_size(pos2(0.5, 0.5), shown);
     painter.add(
         egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(texture.id(), uv),
@@ -269,10 +403,12 @@ impl Card<'_> {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.title));
         let cover = Rect::from_min_size(rect.min, vec2(width, height));
         let lit = response.contains_pointer() || response.has_focus();
+        let t = fade(ui.ctx(), response.id.with("lit"), lit);
         let painter = ui.painter_at(rect.expand(3.0));
 
         if let Some(texture) = self.cover {
-            cover_fit(&painter, texture, cover, 4);
+            cover_zoom(&painter, texture, cover, 4, 1.0 + 0.06 * t);
+            painter.rect_filled(cover, 4, Color32::from_black_alpha((70.0 * t) as u8));
         } else {
             painter.rect_filled(cover, 4, self.color.map_or(c.panel, |x| c.panel.lerp_to_gamma(x, 0.35)));
             wrapped(&painter, self.title, 16.0, c.text, cover.shrink(14.0), 6);
@@ -293,7 +429,7 @@ impl Card<'_> {
             painter.rect_stroke(cover, 4, Stroke::new(2.0, c.link), StrokeKind::Outside);
         }
 
-        let title = if lit { c.link } else { c.text };
+        let title = c.text.lerp_to_gamma(c.link, t);
         let below = Rect::from_min_max(pos2(rect.left(), cover.bottom() + 8.0), rect.max);
         let used = wrapped(&painter, self.title, 14.0, title, below, 2);
         let font = FontId::proportional(12.0);
@@ -301,23 +437,27 @@ impl Card<'_> {
         painter.with_clip_rect(below).galley(below.min + vec2(0.0, used + 2.0), note, c.weak);
 
         let mut clicks = CardClicks::default();
-        if lit && !self.play.is_empty() {
+        if !self.play.is_empty() && (lit || t > 0.0) {
             let center = cover.right_bottom() - vec2(28.0, 32.0);
-            let button = ui.interact(Rect::from_center_size(center, Vec2::splat(40.0)), response.id.with("play"), Sense::click());
-            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.play));
-            let fill = if button.hovered() { DARK.link } else { DARK.accent };
-            painter.circle_filled(center, 20.0, fill);
-            triangle(&painter, center);
-            clicks.play = button.on_hover_text(self.play).clicked();
+            let mut over = 0.0;
+            if lit {
+                let button = ui.interact(Rect::from_center_size(center, Vec2::splat(40.0)), response.id.with("play"), Sense::click());
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.play));
+                over = fade(ui.ctx(), button.id.with("over"), button.hovered());
+                clicks.play = button.on_hover_text(self.play).clicked();
+            }
+            let size = 0.6 + 0.4 * t + 0.1 * over;
+            painter.circle_filled(center, 20.0 * size, DARK.accent.lerp_to_gamma(DARK.link, over).gamma_multiply(t));
+            triangle(&painter, center, size, Color32::WHITE.gamma_multiply(t));
         }
         clicks.open = response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !clicks.play;
         clicks
     }
 }
 
-fn triangle(painter: &egui::Painter, center: Pos2) {
-    let points = vec![center + vec2(-5.0, -8.0), center + vec2(9.0, 0.0), center + vec2(-5.0, 8.0)];
-    painter.add(egui::Shape::convex_polygon(points, Color32::WHITE, Stroke::NONE));
+fn triangle(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let points = [vec2(-5.0, -8.0), vec2(9.0, 0.0), vec2(-5.0, 8.0)].map(|p| center + p * size).to_vec();
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 /// Paints bold text over at most `rows` lines and returns its height.

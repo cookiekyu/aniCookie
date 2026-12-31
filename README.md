@@ -25,6 +25,10 @@ arrives. Nothing is kept: the files go to a temporary folder and are deleted
 when you close the player after watching at least 90%. If you stop earlier, they
 stay so you can resume from the Watch page, or press Delete there.
 
+If the torrent holds several episodes, its page lists them all. Each one downloads
+when you play it and is deleted by itself once watched; the torrent goes when
+everything is watched or you press Delete.
+
 It is still a torrent: you upload to others while watching, it needs disk space
 for the video, and it only plays smoothly if enough seeders are online.
 

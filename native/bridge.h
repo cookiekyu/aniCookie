@@ -40,6 +40,7 @@ public:
 
     // Fetches just this file, in order, right away.
     void start_stream(rust::Str id, std::int32_t index);
+    void discard_file(rust::Str id, std::int32_t index);
     FileSpan file_span(rust::Str id, std::int32_t index) const;
     // Fetch a piece within `ms`. With `read`, it is then listed in pieces().
     void want_piece(rust::Str id, std::int32_t piece, std::int32_t ms, bool read);
@@ -87,6 +88,7 @@ private:
     // Disk writes to wait for while closing.
     int m_flushes = 0;
     float m_stop_ratio = -1.f;
+    int m_failcount = 3;
     // Finished torrents the user started again on purpose: exempt from the ratio rule.
     std::set<std::string> m_keep_seeding;
     rust::Vec<rust::String> m_messages;

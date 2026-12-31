@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use eframe::egui::{self, Align, Button, Color32, Key, Layout, ProgressBar, RichText, Sense, Ui};
+use eframe::egui::{self, Align, Color32, Key, Layout, ProgressBar, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use crate::anilist::{self, Show, Shows};
@@ -19,7 +19,7 @@ use crate::nyaa::{CATEGORIES, Client, FILTERS, Release};
 use crate::player::{self, Item, Progress};
 use crate::settings::Settings;
 use crate::stream::Server;
-use crate::theme::{self, colors, column, panel, section};
+use crate::theme::{self, Button, button, checkbox, colors, column, panel, section};
 use crate::titles;
 
 const ROW: f32 = 34.0;
@@ -67,6 +67,8 @@ struct Shelf {
     keys: Vec<String>,
     /// With the episode number, if known.
     videos: Vec<(Video, Option<u32>)>,
+    /// For streams, the one played last.
+    latest: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,13 +99,12 @@ impl Fix {
     }
 }
 
-/// A torrent with several videos, kept so the next one can be streamed after this one.
+/// A torrent with several videos, while you choose which one to stream.
 struct Pack {
     id: String,
     name: String,
     data: Vec<u8>,
     videos: Vec<FileEntry>,
-    next: Option<i32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -166,7 +167,8 @@ pub struct App {
     streams: Vec<TorrentStatus>,
     playing: HashSet<PathBuf>,
     pack: Option<Pack>,
-    picking: bool,
+    /// Whether watched streams left over from last time were cleaned up.
+    tidied: bool,
 
     settings_path: PathBuf,
     settings: Settings,
@@ -189,14 +191,11 @@ impl App {
         let streams_dir = dir.join("streaming");
         let engine = EngineHandle::start(&dir.join("torrents"), &streams_dir, settings.engine_config())?;
         let server = Server::start(engine.commands())?;
-        // The app may have been closed before it could tidy up a finished stream.
+        // Forget streams whose files are gone.
         for v in library.streams().cloned().collect::<Vec<_>>() {
             let folder_exists = v.path.ancestors().any(|p| p.parent() == Some(&streams_dir) && p.exists());
-            if v.watched || !folder_exists {
+            if !folder_exists {
                 library.remove(&v.path);
-                if let Some(source) = v.stream.filter(|_| folder_exists) {
-                    engine.send(Command::Remove { id: source.torrent, delete_files: true });
-                }
             }
         }
         let (tx, rx) = channel();
@@ -237,7 +236,7 @@ impl App {
             streams: Vec::new(),
             playing: HashSet::new(),
             pack: None,
-            picking: false,
+            tidied: false,
             settings_path,
             draft: settings.clone(),
             settings,
@@ -320,9 +319,16 @@ impl App {
         let (Some(source), Some(mpv)) = (video.stream.clone(), self.mpv.clone()) else {
             return self.error("Streaming needs the mpv player. Install it from mpv.io, then restart this app.");
         };
-        if !self.playing.insert(path.to_owned()) {
+        // One at a time per torrent, because each one takes over the download.
+        if self.is_playing(&source.torrent) {
             return;
         }
+        self.playing.insert(path.to_owned());
+        self.message = None;
+        self.library.touch(path);
+        self.library_changed();
+        // It was paused when the player closed.
+        self.engine.send(Command::Stream { data: None, id: source.torrent.clone(), index: source.index, save_path: PathBuf::new() });
         let url = self.server.url(&source.torrent, source.index);
         let item = Item { path: path.to_owned(), url: Some(url), start: video.resume_at() };
         let (tx, wake) = (self.tx.clone(), ctx.clone());
@@ -336,12 +342,65 @@ impl App {
         });
     }
 
+    fn is_playing(&self, torrent: &str) -> bool {
+        let of_torrent = |v: &Video| v.stream.as_ref().is_some_and(|s| s.torrent == torrent);
+        self.playing.iter().any(|p| self.library.get(p).is_some_and(of_torrent))
+    }
+
+    /// Streams any video of a torrent that is already here, listing it if it is new.
+    fn stream_video(&mut self, ctx: &egui::Context, video: Video) {
+        let Some(source) = video.stream else { return };
+        if self.library.get(&video.path).is_none() {
+            self.library.add_stream(Finished { path: video.path.clone(), group: video.group, size: video.size }, source);
+        }
+        self.play_stream(ctx, &video.path);
+    }
+
+    /// Every video of a streamed torrent, whether or not it was started.
+    fn stream_videos(&self, t: &TorrentStatus) -> Vec<Video> {
+        let files = self.view.stream_files.get(&t.id).map_or(&[][..], |f| f);
+        let mut videos: Vec<Video> = files
+            .iter()
+            .filter(|f| f.size > 0 && is_video(Path::new(&f.path)))
+            .map(|f| {
+                let path = Path::new(&t.save_path).join(&f.path);
+                self.library.get(&path).cloned().unwrap_or_else(|| Video {
+                    path,
+                    group: t.name.clone(),
+                    size: f.size as u64,
+                    stream: Some(StreamSource { torrent: t.id.clone(), index: f.index }),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        videos.sort_by(|a, b| natural(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
+        videos
+    }
+
+    /// How much of a streamed video has arrived, from 0 to 1.
+    fn loaded(&self, video: &Video) -> f32 {
+        let file = video.stream.as_ref().and_then(|s| self.view.stream_files.get(&s.torrent)?.iter().find(|f| f.index == s.index));
+        file.map_or(0.0, |f| (f.done as f64 / f.size.max(1) as f64) as f32)
+    }
+
+    /// Deletes the watched videos of a stream, and the whole stream once nothing is left to watch.
+    fn tidy_stream(&mut self, torrent: &str) {
+        let Some(t) = self.streams.iter().find(|t| t.id == torrent) else { return };
+        let videos = self.stream_videos(t);
+        if videos.iter().all(|v| v.watched) {
+            return self.delete_stream(torrent);
+        }
+        for v in videos.iter().filter(|v| v.watched && v.path.exists()) {
+            if let Some(s) = &v.stream {
+                self.engine.send(Command::Discard { id: torrent.into(), index: s.index });
+            }
+        }
+    }
+
     fn stream_from_pack(&mut self, ctx: &egui::Context, index: i32) {
-        self.picking = false;
-        let Some(pack) = &self.pack else { return };
-        let Some(file) = pack.videos.iter().find(|f| f.index == index).cloned() else { return };
-        let (id, name, data) = (pack.id.clone(), pack.name.clone(), pack.data.clone());
-        let path = self.begin_stream(&id, &name, data, &file);
+        let Some(pack) = self.pack.take() else { return };
+        let Some(file) = pack.videos.iter().find(|f| f.index == index) else { return };
+        let path = self.begin_stream(&pack.id, &pack.name, pack.data, file);
         self.play_stream(ctx, &path);
     }
 
@@ -355,10 +414,7 @@ impl App {
                 let path = self.begin_stream(&info.id, &info.name, data, only);
                 self.play_stream(ctx, &path);
             }
-            _ => {
-                self.pack = Some(Pack { id: info.id, name: info.name, data, videos, next: None });
-                self.picking = true;
-            }
+            _ => self.pack = Some(Pack { id: info.id, name: info.name, data, videos }),
         }
     }
 
@@ -374,13 +430,17 @@ impl App {
             }
             return;
         }
-        self.delete_stream(&source.torrent);
-        self.info(format!("Finished {}. Its temporary files are deleted.", video.name()));
-        if let Some(pack) = self.pack.as_mut().filter(|p| p.id == source.torrent) {
-            let at = pack.videos.iter().position(|f| f.index == source.index);
-            pack.next = at.and_then(|i| pack.videos.get(i + 1)).map(|f| f.index);
-            self.picking = pack.next.is_some();
-        }
+        self.engine.send(Command::Pause(source.torrent.clone()));
+        self.tidy_stream(&source.torrent);
+        self.info(format!("Finished {}. Its temporary file is deleted.", video.name()));
+    }
+
+    /// Deletes one episode; the rest of its torrent stays.
+    fn delete_episode(&mut self, video: &Video) {
+        let Some(source) = video.stream.as_ref().filter(|s| !self.is_playing(&s.torrent)) else { return };
+        self.library.remove(&video.path);
+        self.library_changed();
+        self.engine.send(Command::Discard { id: source.torrent.clone(), index: source.index });
     }
 
     fn delete_stream(&mut self, torrent: &str) {
@@ -393,21 +453,14 @@ impl App {
     }
 
     fn pick_dialog(&mut self, ctx: &egui::Context) {
-        let Some(pack) = self.pack.as_ref().filter(|_| self.picking) else { return };
+        let Some(pack) = &self.pack else { return };
         let (mut chosen, mut close) = (None, false);
         let modal = theme::modal(ctx, "pick").show(ctx, |ui| {
             ui.set_width(640.0);
-            let next = pack.next.and_then(|n| pack.videos.iter().find(|f| f.index == n));
-            ui.heading(if next.is_some() { "Watch the next one?" } else { "Which video do you want to stream?" });
+            ui.heading("Which video do you want to stream?");
             ui.label(&pack.name);
+            ui.weak("You can stream the others from its page on the Watch tab.");
             ui.add_space(8.0);
-            if let Some(f) = next {
-                if ui.button(format!("Stream {}", file_name(&f.path))).clicked() {
-                    chosen = Some(f.index);
-                }
-                ui.add_space(8.0);
-                ui.weak("Or pick another:");
-            }
             egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, ROW, pack.videos.len(), |ui, range| {
                 for f in &pack.videos[range] {
                     ui.horizontal(|ui| {
@@ -419,13 +472,13 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            close = ui.button("Close").clicked();
+            close = button(ui, "Close").clicked();
         });
         close |= modal.should_close();
         if let Some(index) = chosen {
             self.stream_from_pack(ctx, index);
         } else if close {
-            self.picking = false;
+            self.pack = None;
         }
     }
 
@@ -546,11 +599,20 @@ impl App {
             }
         }
         self.view = self.engine.snapshot();
-        let dir = &self.streams_dir;
-        let is_stream = |t: &TorrentStatus| Path::new(&t.save_path).parent() == Some(dir);
+        let dir = self.streams_dir.clone();
+        let is_stream = |t: &TorrentStatus| Path::new(&t.save_path).parent() == Some(&dir);
         (self.streams, self.view.torrents) = std::mem::take(&mut self.view.torrents).into_iter().partition(is_stream);
+        if !self.tidied && !self.streams.is_empty() {
+            // The app may have been closed before it could tidy up a finished stream.
+            self.tidied = true;
+            for t in self.streams.clone() {
+                if self.view.stream_files.contains_key(&t.id) {
+                    self.tidy_stream(&t.id);
+                }
+            }
+        }
         let mut finished = std::mem::take(&mut self.view.finished);
-        finished.retain(|f| !f.path.starts_with(dir));
+        finished.retain(|f| !f.path.starts_with(&dir));
         if self.library.add(finished) {
             self.library_changed();
         }
@@ -618,7 +680,7 @@ impl App {
             let id = show.as_ref().map_or_else(|| format!("group {group}"), |s| format!("show {}", s.id));
             let at = shelf.iter().position(|s| s.id == id).unwrap_or_else(|| {
                 let title = show.as_ref().map_or(group, |s| s.title().to_owned());
-                shelf.push(Shelf { id, title, show, keys: Vec::new(), videos: Vec::new() });
+                shelf.push(Shelf { id, title, show, keys: Vec::new(), videos: Vec::new(), latest: None });
                 shelf.len() - 1
             });
             if let Some(key) = key.filter(|k| !shelf[at].keys.contains(k)) {
@@ -627,10 +689,7 @@ impl App {
             shelf[at].videos.push((video, guess.episode));
         }
         for s in shelf.iter_mut().filter(|s| s.show.is_some()) {
-            // Files without a number, such as extras, go last.
-            s.videos.sort_by(|(a, x), (b, y)| {
-                x.unwrap_or(u32::MAX).cmp(&y.unwrap_or(u32::MAX)).then_with(|| natural(&a.name(), &b.name()))
-            });
+            watch::by_episode(&mut s.videos);
         }
         self.shelf = shelf;
 
@@ -734,10 +793,10 @@ impl App {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Use file names instead").clicked() {
+                if button(ui, "Use file names instead").clicked() {
                     choice = Some(None);
                 }
-                close = ui.button("Cancel").clicked();
+                close = button(ui, "Cancel").clicked();
             });
         });
         close |= modal.should_close();
@@ -812,7 +871,7 @@ impl App {
         let frame = egui::Frame::new().fill(colors(ui).raised).inner_margin(egui::Margin::symmetric(28, 8));
         egui::Panel::bottom("message").frame(frame).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                dismissed = ui.button("Dismiss").clicked();
+                dismissed = button(ui, "Dismiss").clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(text).truncate()));
             });
         });
@@ -833,20 +892,20 @@ impl App {
             ui.vertical(|ui| {
                 let label = ui.label(theme::bold("Category", 14.0));
                 let selected = CATEGORIES[self.category].1;
-                egui::ComboBox::from_id_salt("category").width(230.0).selected_text(selected).show_ui(ui, |ui| {
+                theme::soft(ui, egui::Id::unique("category menu"), |ui, _| egui::ComboBox::from_id_salt("category").width(230.0).selected_text(selected).show_ui(ui, |ui| {
                     for (i, (_, name)) in CATEGORIES.iter().enumerate() {
                         ui.selectable_value(&mut self.category, i, *name);
                     }
-                }).response.labelled_by(label.id);
+                }).response).labelled_by(label.id);
             });
             ui.vertical(|ui| {
                 let label = ui.label(theme::bold("Filter", 14.0));
                 let selected = FILTERS[self.filter].1;
-                egui::ComboBox::from_id_salt("filter").width(130.0).selected_text(selected).show_ui(ui, |ui| {
+                theme::soft(ui, egui::Id::unique("filter menu"), |ui, _| egui::ComboBox::from_id_salt("filter").width(130.0).selected_text(selected).show_ui(ui, |ui| {
                     for (i, (_, name)) in FILTERS.iter().enumerate() {
                         ui.selectable_value(&mut self.filter, i, *name);
                     }
-                }).response.labelled_by(label.id);
+                }).response).labelled_by(label.id);
             });
             ui.vertical(|ui| {
                 ui.label(theme::bold(" ", 14.0));
@@ -884,9 +943,11 @@ impl App {
         let mut chosen: Option<(Release, Choice)> = None;
         let mut show_streams = false;
         let (good, bad) = (colors(ui).good, colors(ui).bad);
-        panel(ui, |ui| TableBuilder::new(ui)
+        panel(ui, |ui| {
+            let across = ui.max_rect().x_range();
+            TableBuilder::new(ui)
             .id_salt("results")
-            .striped(true)
+            .striped(false) // theme::table_row does it
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::remainder().at_least(200.0).clip(true))
             .column(Column::exact(80.0))
@@ -914,8 +975,9 @@ impl App {
             })
             .body(|body| {
                 body.rows(TABLE_ROW, results.len(), |mut row| {
-                    let r = &results[row.index()];
+                    let (index, r) = (row.index(), &results[row.index()]);
                     row.col(|ui| {
+                        theme::table_row(ui, across, index);
                         let text = RichText::new(&r.title);
                         let (text, note) = match (r.trusted, r.remake) {
                             (true, _) => (text.color(good), "\nTrusted uploader"),
@@ -933,7 +995,7 @@ impl App {
                         if known.contains(r.info_hash.as_str()) {
                             ui.weak("In downloads");
                         } else if streaming.contains(r.info_hash.as_str()) {
-                            show_streams |= ui.button("Show stream").clicked();
+                            show_streams |= button(ui, "Show stream").clicked();
                         } else if self.fetching.contains(&r.info_hash) {
                             ui.spinner();
                         } else {
@@ -942,16 +1004,17 @@ impl App {
                             {
                                 chosen = Some((r.clone(), Choice::Stream));
                             }
-                            if ui.button("Download").clicked() {
+                            if button(ui, "Download").clicked() {
                                 chosen = Some((r.clone(), Choice::Download));
                             }
-                            if ui.button("Choose files").on_hover_text("Add without starting, to pick files first").clicked() {
+                            if button(ui, "Choose files").on_hover_text("Add without starting, to pick files first").clicked() {
                                 chosen = Some((r.clone(), Choice::ChooseFiles));
                             }
                         }
                     });
                 });
-            }));
+            });
+        });
         if sort != self.sort {
             self.sort = sort;
             self.sort_results();
@@ -974,7 +1037,7 @@ impl App {
             if ui.add_enabled(!self.magnet.trim().is_empty(), Button::new("Add")).clicked() || entered {
                 self.add_magnet();
             }
-            if ui.button("Open torrent file…").clicked() {
+            if button(ui, "Open torrent file…").clicked() {
                 self.spawn(ui.ctx(), || {
                     rfd::FileDialog::new().add_filter("Torrent", &["torrent"]).pick_files().map(Event::PickedTorrents)
                 });
@@ -1001,12 +1064,13 @@ impl App {
         let mut command: Option<Command> = None;
         let mut removing: Option<Removal> = None;
         panel(ui, |ui| {
+            let across = ui.max_rect().x_range();
             let c = colors(ui);
             ui.visuals_mut().selection.bg_fill = c.raised.lerp_to_gamma(c.accent, 0.25);
             ui.visuals_mut().selection.stroke.color = c.strong;
             TableBuilder::new(ui)
             .id_salt("torrents")
-            .striped(true)
+            .striped(false) // theme::table_row does it
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::remainder().at_least(160.0).clip(true))
@@ -1026,7 +1090,14 @@ impl App {
                 body.rows(TABLE_ROW, torrents.len(), |mut row| {
                     let t = &torrents[row.index()];
                     row.set_selected(self.selected.as_ref() == Some(&t.id));
-                    row.col(|ui| _ = ui.add(egui::Label::new(&t.name).truncate().selectable(false)));
+                    row.set_hovered(false);
+                    let (index, selected) = (row.index(), self.selected.as_ref() == Some(&t.id));
+                    row.col(|ui| {
+                        if !selected {
+                            theme::table_row(ui, across, index);
+                        }
+                        ui.add(egui::Label::new(&t.name).truncate().selectable(false));
+                    });
                     row.col(|ui| {
                         ui.add(ProgressBar::new(t.progress).desired_width(80.0).fill(c.accent).desired_height(6.0));
                         ui.add(egui::Label::new(percent(t.progress)).selectable(false));
@@ -1051,13 +1122,13 @@ impl App {
                     row.col(|ui| {
                         if stopped(t.state) {
                             let name = if t.state == State::Finished { "Seed" } else { "Start" };
-                            if ui.button(name).clicked() {
+                            if button(ui, name).clicked() {
                                 command = Some(Command::Resume(t.id.clone()));
                             }
-                        } else if ui.button("Pause").clicked() {
+                        } else if button(ui, "Pause").clicked() {
                             command = Some(Command::Pause(t.id.clone()));
                         }
-                        if ui.button("Remove").clicked() {
+                        if button(ui, "Remove").clicked() {
                             removing = Some(Removal { id: t.id.clone(), name: t.name.clone(), delete_files: false });
                         }
                     });
@@ -1082,7 +1153,7 @@ impl App {
     fn details(&mut self, ui: &mut Ui, t: &TorrentStatus) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button("Open folder").clicked() {
+            if button(ui, "Open folder").clicked() {
                 if let Err(e) = open_folder(Path::new(&t.save_path)) {
                     self.error(format!("{e:#}"));
                 }
@@ -1105,8 +1176,8 @@ impl App {
         }
         let set_all = ui
             .horizontal(|ui| {
-                let all = ui.button("Select all").clicked();
-                let none = ui.button("Select none").clicked();
+                let all = button(ui, "Select all").clicked();
+                let none = button(ui, "Select none").clicked();
                 if all { Some(true) } else if none { Some(false) } else { None }
             })
             .inner;
@@ -1125,11 +1196,11 @@ impl App {
                     let fraction = if f.size > 0 { f.done as f32 / f.size as f32 } else { 1.0 };
                     ui.add_sized([44.0, 32.0], egui::Label::new(percent(fraction)));
                     ui.add_sized([80.0, 32.0], egui::Label::new(size(f.size)));
-                    if ui.checkbox(&mut f.wanted, &f.path).changed() {
+                    if checkbox(ui, &mut f.wanted, &f.path).changed() {
                         self.engine.send(set(f.index, f.wanted));
                     }
                     let path = Path::new(&t.save_path).join(&f.path);
-                    if self.library.get(&path).is_some() && ui.button("Play").clicked() {
+                    if self.library.get(&path).is_some() && button(ui, "Play").clicked() {
                         play = Some(path);
                     }
                 });
@@ -1149,11 +1220,11 @@ impl App {
             ui.add_space(4.0);
             ui.label(&r.name);
             ui.add_space(8.0);
-            ui.checkbox(&mut r.delete_files, "Also permanently delete the downloaded files");
+            checkbox(ui, &mut r.delete_files, "Also permanently delete the downloaded files");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 confirm = ui.add(theme::primary(if r.delete_files { "Remove and delete files" } else { "Remove" })).clicked();
-                cancel = ui.button("Cancel").clicked();
+                cancel = button(ui, "Cancel").clicked();
             });
         });
         if confirm {
@@ -1178,7 +1249,7 @@ impl App {
             ui.label("Download folder");
             ui.horizontal(|ui| {
                 ui.label(d.download_dir.display().to_string());
-                if ui.button("Change…").clicked() {
+                if button(ui, "Change…").clicked() {
                     let (tx, ctx, start) = (self.tx.clone(), ui.ctx().clone(), d.download_dir.clone());
                     std::thread::spawn(move || {
                         if let Some(path) = rfd::FileDialog::new().set_directory(start).pick_folder() {
@@ -1205,7 +1276,7 @@ impl App {
 
             ui.label("Seeding");
             ui.horizontal(|ui| {
-                let label = ui.checkbox(&mut d.stop_seeding, "Stop at ratio");
+                let label = checkbox(ui, &mut d.stop_seeding, "Stop at ratio");
                 ui.add_enabled(d.stop_seeding, egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2)).labelled_by(label.id);
                 ui.weak("1.00 means you have uploaded as much as you downloaded");
             });
@@ -1216,14 +1287,14 @@ impl App {
             let d = &mut self.draft;
             ui.label("Video player");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.default_player, "Always use the Windows default player");
+                checkbox(ui, &mut d.default_player, "Always use the Windows default player");
                 ui.weak(if self.mpv.is_some() { "Otherwise mpv, which remembers your position" } else { "mpv was not found" });
             });
             ui.end_row();
 
             ui.label("Names and posters");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.anilist, "Get them from AniList");
+                checkbox(ui, &mut d.anilist, "Get them from AniList");
                 ui.weak("Sends the show names found in your file names to anilist.co");
             });
             ui.end_row();
@@ -1234,7 +1305,7 @@ impl App {
             let label = ui.label("Incoming port");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut d.port).range(1024..=65535)).labelled_by(label.id);
-                ui.checkbox(&mut d.port_forwarding, "Ask the router to open it (UPnP)");
+                checkbox(ui, &mut d.port_forwarding, "Ask the router to open it (UPnP)");
             });
             ui.end_row();
         });
@@ -1388,8 +1459,7 @@ mod tests {
         let torrent = crate::engine::tests::make_named(&tmp.path().join("src"), ["Show 1.mkv", "Show 2.mkv"], None);
         let info = read_torrent(&torrent).unwrap();
         app.stream_ready(&ctx, torrent.clone(), info.clone());
-        assert!(app.picking, "two videos, so it asks which");
-        app.picking = false;
+        assert!(app.pack.take().is_some(), "two videos, so it asks which");
 
         let path = app.begin_stream(&info.id, &info.name, torrent, &info.files[0]);
         let folder = tmp.path().join("streaming");
@@ -1404,14 +1474,48 @@ mod tests {
         tx.send(closed()).unwrap();
         wait(&mut app, "paused", &|a| a.streams.first().is_some_and(|t| t.state == State::Paused));
         assert_eq!(app.library.get(&path).unwrap().resume_at(), Some(400.0));
-        assert!(!app.picking);
 
-        // Finished: gone from the list and the disk, and the next one is offered.
-        tx.send(played(950.0)).unwrap();
-        tx.send(closed()).unwrap();
+        // The other video is listed too, and can be streamed from the same torrent.
+        let shelf = |a: &App| a.stream_shelf(&a.streams[0]);
+        assert_eq!((shelf(&app).videos.len(), shelf(&app).next()), (2, 0));
+        let second = shelf(&app).videos[1].0.clone();
+        let index = second.stream.as_ref().unwrap().index;
+        app.library.add_stream(Finished { path: second.path.clone(), group: String::new(), size: second.size }, second.stream.clone().unwrap());
+        app.engine.send(Command::Stream { data: None, id: info.id.clone(), index, save_path: PathBuf::new() });
+        wait(&mut app, "switched", &|a| {
+            a.streams[0].state != State::Paused && a.view.stream_files[&info.id].iter().all(|f| f.wanted == (f.index == index))
+        });
+        assert_eq!(shelf(&app).next(), 1);
+
+        // Finished: only its own file is deleted, and the half-watched one is next.
+        std::fs::create_dir_all(second.path.parent().unwrap()).unwrap();
+        std::fs::write(&second.path, "x").unwrap();
+        std::fs::write(&path, "half watched").unwrap();
+        let finish = |path: &Path| {
+            tx.send(Event::Played(Progress { path: path.into(), position: 950.0, duration: 1000.0, ended: false })).unwrap();
+            tx.send(Event::StreamClosed { path: path.into(), problem: None }).unwrap();
+        };
+        finish(&second.path);
+        wait(&mut app, "discarded", &|a| !second.path.exists() && a.streams.len() == 1);
+        assert!(path.exists() && app.library.get(&second.path).unwrap().watched);
+        assert_eq!(app.library.get(&path).unwrap().resume_at(), Some(400.0));
+        assert_eq!(shelf(&app).next(), 0);
+
+        // Deleted by hand: only that one goes, and it can be started afresh.
+        app.library.set_progress(&second.path, 300.0, 1000.0, false);
+        std::fs::write(&second.path, "x").unwrap();
+        let started = app.library.get(&second.path).unwrap().clone();
+        app.delete_episode(&started);
+        wait(&mut app, "deleted by hand", &|a| !second.path.exists() && a.streams.len() == 1);
+        assert!(path.exists() && app.library.get(&second.path).is_none());
+        assert_eq!(shelf(&app).videos[1].0.resume_at(), None);
+        app.library.add_stream(Finished { path: second.path.clone(), group: String::new(), size: second.size }, second.stream.clone().unwrap());
+        app.library.set_watched(&second.path, true);
+
+        // Once everything is watched, the whole stream goes.
+        finish(&path);
         wait(&mut app, "deleted", &|a| a.streams.is_empty() && std::fs::read_dir(&folder).unwrap().count() == 0);
-        assert!(app.library.get(&path).is_none() && app.picking);
-        assert_eq!(app.pack.as_ref().unwrap().next, Some(1));
+        assert!(app.library.streams().next().is_none());
     }
 
     /// Saves pictures of each page to `target/screenshots`, using a real search.
@@ -1427,6 +1531,7 @@ mod tests {
         let mut h = Harness::builder()
             .with_size([1280.0, 800.0])
             .with_theme(egui::Theme::Dark)
+            .with_step_dt(1.0 / 60.0) // as on a real screen, so animations can be seen
             .build_eframe(|cc| App::new(&cc.egui_ctx, tmp.path()).unwrap());
         fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
             for _ in 0..300 {
@@ -1446,6 +1551,9 @@ mod tests {
         h.state_mut().search(&ctx);
         wait(&mut h, |a| a.results.is_some());
         save(&mut h, "1-search.png");
+        h.get_all_by_label("Download").next().unwrap().hover();
+        h.run_steps(20);
+        save(&mut h, "13-hover-result.png");
 
         h.get_all_by_label("Choose files").next().unwrap().click();
         wait(&mut h, |a| !a.view.files.is_empty());
@@ -1489,15 +1597,37 @@ mod tests {
         wait(&mut h, |a| pictures(a, Art::Cover) == 3 && !a.looking_up && a.shelf.len() == 3);
         // The stream just started, so its page is open.
         h.get_by_label("Resume episode 1");
+        h.get_by_label("Episode 2");
         wait(&mut h, |a| pictures(a, Art::Banner) == 1);
+        h.set_size(egui::vec2(1280.0, 1000.0)); // tall enough for the episodes
+        h.state_mut().message = None;
+        h.run_steps(3);
         save(&mut h, "8-stream.png");
+        h.set_size(egui::vec2(1280.0, 800.0));
+        // The page's own button, and one for the episode that was started.
+        assert_eq!(h.get_all_by_label("Delete").count(), 2);
+        h.get_all_by_label("Delete").last().unwrap().click();
+        h.run_steps(3);
+        wait(&mut h, |a| a.library.get(&streamed).is_none() && a.streams.len() == 1);
+        h.get_by_label("Play episode 1");
         h.get_by_label("← Library").click();
         h.run_steps(3);
         for title in ["Blue Box Season 2", "Your Name.", "Frieren: Beyond Journey’s End", "Holiday"] {
             h.get_by_label(title);
         }
         h.get_by_label("Your Name.").hover();
-        h.run_steps(3);
+        let mut last = h.render().unwrap();
+        let mut moving = 0;
+        for i in 0..20 {
+            h.step();
+            let now = h.render().unwrap();
+            moving += usize::from(now != last);
+            last = now;
+            if i == 3 {
+                save(&mut h, "11-hover-midway.png");
+            }
+        }
+        assert!((5..15).contains(&moving), "the hover effect took {moving} frames");
         save(&mut h, "5-watch.png");
         h.get_by_label("Frieren: Beyond Journey’s End").click();
         h.run_steps(3);
@@ -1506,6 +1636,9 @@ mod tests {
         h.get_by_label("Resume 12:34");
         h.get_by_label("Episode 10");
         save(&mut h, "9-show.png");
+        h.get_by_label("Resume 12:34").hover();
+        h.run_steps(20);
+        save(&mut h, "12-hover-row.png");
         h.get_by_label("Wrong show?").click();
         h.run_steps(2);
         wait(&mut h, |a| a.fix.as_ref().is_some_and(|f| f.found.is_some()));

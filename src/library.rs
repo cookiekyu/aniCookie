@@ -109,6 +109,14 @@ impl Library {
         });
     }
 
+    /// Makes it the newest.
+    pub fn touch(&mut self, path: &Path) {
+        if let Some(i) = self.videos.iter().position(|v| v.path == path) {
+            let video = self.videos.remove(i);
+            self.videos.push(video);
+        }
+    }
+
     pub fn remove(&mut self, path: &Path) {
         self.videos.retain(|v| v.path != path);
     }

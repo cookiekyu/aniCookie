@@ -11,7 +11,9 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::engine::{Command, PieceRequest};
 
-/// How much to fetch beyond the part being played.
+/// How much to rush beyond the part being played, once playing. It starts with one piece and
+/// doubles with every piece sent: libtorrent fetches rushed pieces in random order, so rushing
+/// many from the start would delay the very first one, and with it the picture.
 const AHEAD: i64 = 32 * 1024 * 1024;
 
 pub struct Server {
@@ -104,12 +106,14 @@ fn serve(connection: &TcpStream, engine: &Sender<Command>, token: &str) -> Resul
 
     let length = i64::from(span.piece_length);
     let last = ((span.offset + span.size - 1) / length) as i32;
-    let ahead = (AHEAD / length).max(2) as i32;
+    let most = (AHEAD / length).max(2) as i32;
+    let mut ahead = 1;
     let mut at = span.offset + start;
     let stop = span.offset + end;
     while at < stop {
         let piece = (at / length) as i32;
         let data = read_piece(connection, engine, &id, piece, last.min(piece + ahead))?;
+        ahead = most.min(ahead * 2);
         let from = (at % length) as usize;
         let to = data.len().min(from + (stop - at) as usize);
         let chunk = data.get(from..to).filter(|c| !c.is_empty()).context("short piece")?;
@@ -190,7 +194,7 @@ mod tests {
     fn get(url: &str, range: &str) -> (u16, Vec<u8>) {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(30)))
             .proxy(None)
             .build()
             .into();
@@ -281,6 +285,101 @@ mod tests {
         }
         assert!(streams.exists() && src.join("パック/a.bin").exists());
         drop(seeder);
+    }
+
+    /// Passes a peer's data on at `rate` bytes per second. Returns the port to connect to.
+    fn slow_relay(peer: u16, rate: f64) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for near in listener.incoming().flatten() {
+                let Ok(far) = TcpStream::connect(("127.0.0.1", peer)) else { return };
+                let (mut up, mut to) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut up, &mut to));
+                std::thread::spawn(move || {
+                    let (mut far, mut near, mut chunk) = (far, near, [0; 8192]);
+                    let mut free = Instant::now();
+                    while let Ok(n @ 1..) = far.read(&mut chunk) {
+                        free = free.max(Instant::now()) + Duration::from_secs_f64(n as f64 / rate);
+                        std::thread::sleep(free.saturating_duration_since(Instant::now()));
+                        if near.write_all(&chunk[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn what_a_player_needs_first_arrives_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let video: Vec<u8> = (0..6_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let torrent = fake::make_named(&src, ["clip.mkv", "other.bin"], Some(video.clone()));
+        let (_seeder, port) = seed(tmp.path(), &src, &torrent);
+        let streams = tmp.path().join("streaming");
+        let engine = EngineHandle::start(&tmp.path().join("state"), &streams, fake::config(-1.0)).unwrap();
+        let id = crate::engine::read_torrent(&torrent).unwrap().id;
+        let server = Server::start(engine.commands()).unwrap();
+        engine.send(Command::Stream { data: Some(torrent), id: id.clone(), index: 0, save_path: streams.join("one") });
+        engine.send(Command::ConnectPeer { id: id.clone(), port: slow_relay(port, 1_000_000.0) });
+
+        // Like mpv: read the start, then the index at the end, and only then play. The first
+        // connection asks for the whole file, as players do.
+        let url = server.url(&id, 0);
+        let address = url.trim_start_matches("http://").split_once('/').unwrap();
+        let mut player = TcpStream::connect(address.0).unwrap();
+        write!(player, "GET /{} HTTP/1.1\r\nRange: bytes=0-\r\n\r\n", address.1).unwrap();
+        let mut start = vec![0; 100_000];
+        player.read_exact(&mut start).unwrap();
+        drop(player);
+        assert_eq!(get(&url, "bytes=-1000"), (206, video[video.len() - 1000..].to_vec()));
+        let progress = engine.snapshot().torrents[0].progress;
+        assert!(progress < 0.35, "could only start playing at {progress}");
+    }
+
+    #[test]
+    fn deletes_one_video_and_keeps_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let torrent = fake::make_torrent(&src);
+        let read = |name: &str| std::fs::read(src.join("パック").join(name)).unwrap();
+        let (a, b) = (read("a.bin"), read("b.bin"));
+        let (seeder, port) = seed(tmp.path(), &src, &torrent);
+        let (state, streams) = (tmp.path().join("state"), tmp.path().join("streaming"));
+        let save_path = streams.join("one");
+        let engine = EngineHandle::start(&state, &streams, fake::config(-1.0)).unwrap();
+        let id = crate::engine::read_torrent(&torrent).unwrap().id;
+        let stream = |engine: &EngineHandle, data: Option<Vec<u8>>, index| {
+            engine.send(Command::Stream { data, id: id.clone(), index, save_path: save_path.clone() });
+            engine.send(Command::ConnectPeer { id: id.clone(), port });
+        };
+        let server = Server::start(engine.commands()).unwrap();
+        stream(&engine, Some(torrent.clone()), 0);
+        assert_eq!(get(&server.url(&id, 0), "bytes=0-"), (206, a.clone()));
+        // Stopped, then the second one from the same torrent.
+        engine.send(Command::Pause(id.clone()));
+        stream(&engine, None, 1);
+        assert_eq!(get(&server.url(&id, 1), "bytes=0-"), (206, b.clone()));
+
+        engine.send(Command::Discard { id: id.clone(), index: 1 });
+        wait(&engine, "discarded", |t| !save_path.join("パック/b.bin").exists() && t.len() == 1 && t[0].wanted == 0);
+        assert!(save_path.join("パック/a.bin").exists());
+
+        // The first one is still here without anyone to fetch it from, also after a restart.
+        drop((engine, server, seeder));
+        let engine = EngineHandle::start(&state, &streams, fake::config(-1.0)).unwrap();
+        let server = Server::start(engine.commands()).unwrap();
+        engine.send(Command::Stream { data: None, id: id.clone(), index: 0, save_path: save_path.clone() });
+        assert_eq!(get(&server.url(&id, 0), "bytes=0-"), (206, a));
+
+        // The deleted one can be fetched again.
+        let (_seeder, port) = seed(&tmp.path().join("again"), &src, &torrent);
+        engine.send(Command::Stream { data: None, id: id.clone(), index: 1, save_path: save_path.clone() });
+        engine.send(Command::ConnectPeer { id: id.clone(), port });
+        assert_eq!(get(&server.url(&id, 1), "bytes=0-"), (206, b));
     }
 
     /// Real mpv, no window or sound, playing a clip that arrives from a local peer.

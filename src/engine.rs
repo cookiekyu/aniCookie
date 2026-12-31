@@ -104,6 +104,7 @@ pub mod ffi {
         fn set_file_wanted(self: Pin<&mut Engine>, id: &str, index: i32, wanted: bool) -> Result<()>;
         fn apply_config(self: Pin<&mut Engine>, cfg: &EngineConfig) -> Result<()>;
         fn start_stream(self: Pin<&mut Engine>, id: &str, index: i32) -> Result<()>;
+        fn discard_file(self: Pin<&mut Engine>, id: &str, index: i32) -> Result<()>;
         fn file_span(self: &Engine, id: &str, index: i32) -> Result<FileSpan>;
         fn want_piece(self: Pin<&mut Engine>, id: &str, piece: i32, ms: i32, read: bool) -> Result<()>;
         fn unwant_piece(self: Pin<&mut Engine>, id: &str, piece: i32) -> Result<()>;
@@ -135,12 +136,17 @@ pub enum Command {
     Configure(EngineConfig),
     /// Fetch one file for watching. `data` is the torrent file, unless it was added before.
     Stream { data: Option<Vec<u8>>, id: String, index: i32, save_path: PathBuf },
+    /// Delete one streamed file and keep the rest of its torrent, paused.
+    Discard { id: String, index: i32 },
     FileSpan { id: String, index: i32, reply: Sender<Result<FileSpan>> },
     ReadPiece(PieceRequest),
     #[cfg(test)]
     ConnectPeer { id: String, port: u16 },
     Shutdown,
 }
+
+/// How much of the end of a streamed file to fetch first.
+const TAIL: i64 = 512 * 1024;
 
 pub struct PieceRequest {
     pub id: String,
@@ -157,6 +163,8 @@ pub struct Snapshot {
     pub torrents: Vec<TorrentStatus>,
     pub files_of: Option<String>,
     pub files: Vec<FileEntry>,
+    /// Files of every streamed torrent.
+    pub stream_files: HashMap<String, Vec<FileEntry>>,
     /// Not shown yet; the window takes these.
     pub messages: Vec<String>,
     /// Videos that became complete; the window takes these too.
@@ -357,7 +365,7 @@ fn run(
                 }
                 Ok(command) => {
                     changed = true;
-                    if let Command::Remove { id, .. } | Command::Stream { id, .. } = &command {
+                    if let Command::Remove { id, .. } | Command::Stream { id, .. } | Command::Discard { id, .. } = &command {
                         reads.forget(id);
                     }
                     let folder = match &command {
@@ -403,6 +411,12 @@ fn run(
         }
         let files = selected.as_ref().and_then(|id| engine.files(id, false).ok()).unwrap_or_default();
 
+        let stream_files = torrents
+            .iter()
+            .filter(|t| stream_folder(t, streams_dir).is_some())
+            .filter_map(|t| Some((t.id.clone(), engine.files(&t.id, false).ok()?)))
+            .collect();
+
         let mut finished = finished_videos(&engine, &torrents, &mut seen);
 
         let mut s = shared.lock().unwrap();
@@ -411,6 +425,7 @@ fn run(
         s.torrents = torrents;
         s.files_of = selected.clone();
         s.files = files;
+        s.stream_files = stream_files;
         s.messages.append(&mut messages);
     }
 }
@@ -450,13 +465,21 @@ fn apply(mut engine: std::pin::Pin<&mut ffi::Engine>, command: Command) -> Resul
         Command::Resume(id) => engine.resume(&id)?,
         Command::Remove { id, delete_files } => engine.remove(&id, delete_files)?,
         Command::SetFileWanted { id, index, wanted } => engine.set_file_wanted(&id, index, wanted)?,
+        Command::Discard { id, index } => engine.discard_file(&id, index)?,
         Command::Configure(config) => engine.apply_config(&config)?,
         Command::Stream { data, id, index, save_path } => {
             if let Some(data) = data {
                 std::fs::create_dir_all(&save_path)?;
                 engine.as_mut().add_file(&data, &save_path.to_string_lossy(), true)?;
             }
-            engine.start_stream(&id, index)?;
+            engine.as_mut().start_stream(&id, index)?;
+            // Players read the index at the end of the file before showing anything.
+            let span = engine.file_span(&id, index)?;
+            let piece = |offset: i64| (offset / i64::from(span.piece_length)) as i32;
+            let end = span.offset + span.size;
+            for p in piece(span.offset.max(end - TAIL))..=piece(end - 1) {
+                engine.as_mut().want_piece(&id, p, 0, false)?;
+            }
         }
         #[cfg(test)]
         Command::ConnectPeer { id, port } => engine.connect_peer(&id, "127.0.0.1", port)?,
