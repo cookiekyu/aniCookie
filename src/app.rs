@@ -35,6 +35,7 @@ use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
 use crate::player::{self, Item, Progress};
 use crate::profile::Profile;
 use crate::settings::Settings;
+use crate::skip;
 use crate::stream::Server;
 use crate::theme::{self, Button, button, checkbox, colors, column, panel, section};
 use crate::titles;
@@ -81,6 +82,7 @@ enum Event {
     Measured(storage::Usage),
     StreamClosed { path: PathBuf, problem: Option<String> },
     LookedUp { key: String, result: Result<Option<Show>> },
+    Songs { path: PathBuf, parts: Vec<skip::Part> },
     Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
     GotPicture { of: (i64, Art), texture: Option<egui::TextureHandle> },
     FixFound { text: String, result: Result<Vec<Show>> },
@@ -739,6 +741,7 @@ impl App {
                         Err(e) => self.lookup_problem = Some((format!("{e:#}"), Instant::now())),
                     }
                 }
+                Event::Songs { path, parts } => self.songs_found(path, parts),
                 Event::Refreshed { ids, result } => {
                     self.looking_up = false;
                     match result {
@@ -1576,6 +1579,13 @@ impl App {
             ui.horizontal(|ui| {
                 checkbox(ui, &mut d.anilist, "Get them from AniList");
                 ui.weak("Sends the show names found in your file names to anilist.co");
+            });
+            ui.end_row();
+
+            theme::name(ui, "Skip button");
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(d.anilist, |ui| checkbox(ui, &mut d.aniskip, "Find openings and endings with AniSkip"));
+                ui.weak("Sends the show and episode to aniskip.com if the video has no chapters for them");
             });
             ui.end_row();
 

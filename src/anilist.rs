@@ -25,7 +25,7 @@ const RETRY_MISSING: u64 = 3 * 24 * 60 * 60;
 /// Facts about a show that is still running change, so ask again after a while.
 const STALE: u64 = 7 * 24 * 60 * 60;
 
-pub(crate) const FIELDS: &str = "id title{romaji english native} synonyms format status description(asHtml:false) episodes season \
+pub(crate) const FIELDS: &str = "id idMal title{romaji english native} synonyms format status description(asHtml:false) episodes season \
     seasonYear averageScore genres popularity siteUrl bannerImage coverImage{large color} \
     nextAiringEpisode{episode airingAt}";
 
@@ -33,6 +33,8 @@ pub(crate) const FIELDS: &str = "id title{romaji english native} synonyms format
 #[serde(default)]
 pub struct Show {
     pub id: i64,
+    /// Its number on MyAnimeList: 0 if it has none, `None` for shows saved before this was kept.
+    pub mal: Option<i64>,
     pub romaji: String,
     pub english: Option<String>,
     pub format: String,
@@ -119,7 +121,7 @@ impl Show {
     }
 
     fn is_outdated(&self) -> bool {
-        self.updated == 0 || (self.status != "FINISHED" && now() > self.updated + STALE)
+        self.updated == 0 || self.mal.is_none() || (self.status != "FINISHED" && now() > self.updated + STALE)
     }
 
     pub(crate) fn from_json(v: &Value) -> Option<Self> {
@@ -131,6 +133,7 @@ impl Show {
         names.extend(v["synonyms"].as_array().into_iter().flatten().filter_map(text));
         Some(Self {
             id: v["id"].as_i64()?,
+            mal: Some(v["idMal"].as_i64().unwrap_or(0)),
             romaji: text(&title["romaji"]).or_else(|| names.first().cloned())?,
             english: text(&title["english"]),
             format: text(&v["format"]).unwrap_or_default(),
@@ -484,7 +487,7 @@ impl Shows {
     pub fn refresh(&mut self, asked: &[i64], fresh: Vec<Show>) -> Result<()> {
         // Those AniList left out keep their old facts, without being asked for again right away.
         for show in asked.iter().filter_map(|id| self.shows.get(id).cloned()).collect::<Vec<_>>() {
-            self.shows.insert(show.id, Show { updated: now(), ..show });
+            self.shows.insert(show.id, Show { updated: now(), mal: show.mal.or(Some(0)), ..show });
         }
         self.shows.extend(fresh.into_iter().filter(|s| asked.contains(&s.id)).map(|s| (s.id, s)));
         self.save()

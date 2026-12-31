@@ -13,6 +13,8 @@ use anyhow::{Context, Result, bail};
 use eframe::egui::Context as Ctx;
 use serde_json::{Value, json};
 
+use crate::skip::{self, Part};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     pub path: PathBuf,
@@ -273,6 +275,8 @@ pub struct Live {
     pub before: bool,
     pub more: bool,
     pub tracks: Vec<Track>,
+    /// The songs that its chapters tell about.
+    pub songs: Vec<Part>,
     /// mpv is gone.
     pub closed: bool,
 }
@@ -356,6 +360,7 @@ impl Control {
             let (paused, volume) = (get("pause")?, get("volume")?);
             let (at, count) = (get("playlist-pos")?, get("playlist-count")?);
             let tracks = tracks(&get("track-list")?);
+            let songs = skip::from_chapters(&get("chapter-list")?, duration.as_f64().unwrap_or(0.0));
             self.change(|live| {
                 live.title = title.as_str().unwrap_or_default().to_owned();
                 live.path = path.as_str().map(|p| p.replace('/', "\\").into());
@@ -364,6 +369,7 @@ impl Control {
                 live.paused = paused == true;
                 live.volume = volume.as_f64().unwrap_or(live.volume);
                 live.tracks = tracks;
+                live.songs = songs;
                 live.before = at.as_i64().is_some_and(|at| at > 0);
                 live.more = at.as_i64().zip(count.as_i64()).is_some_and(|(at, count)| at + 1 < count);
             });

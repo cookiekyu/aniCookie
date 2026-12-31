@@ -22,7 +22,7 @@ stopped and what you have watched. Pick one of 12 themes.
 ![The library, the page of a show with its episodes, and changing the theme](docs/previews/watch.gif)
 
 **Watch in the app.** Downloads and streams play in the window. Choose subtitles and audio,
-change the volume with the mouse wheel, and go on to the next episode.
+change the volume with the mouse wheel, skip openings and endings, and go on to the next episode.
 
 ![A video playing in the app: choosing subtitles and audio, changing the volume, jumping ahead and going to the next episode](docs/previews/player.gif)
 
@@ -163,6 +163,13 @@ list what the video has. **Previous** and **Next** are there for downloads with 
 | J, A | Next subtitles, next audio |
 | F, or a double click | Fullscreen. Esc leaves it |
 | H | Hide or show the controls |
+| S | Skip the opening or ending |
+
+**Skip opening** and **Skip ending** appear, see-through, for the first 10 seconds of the song.
+After that they show with the controls. The times come from the video's chapters. If it has none
+for the songs, the app asks [AniSkip](https://aniskip.com), where viewers collect them; this sends
+the show's MyAnimeList number, the episode number and the length of the video. You can turn that
+off under **Settings**, Watching. Without times from either, there is no button.
 
 To use a separate mpv window instead, tick that under **Settings**, Watching. The app also
 does this by itself on a PC without DirectX 12.
@@ -274,6 +281,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/library.rs` | Downloaded videos, positions and watched marks |
 | `src/history.rs` | What you finished watching, and when |
 | `src/player.rs` | Runs mpv, steers it and follows its progress |
+| `src/skip.rs` | Where openings and endings are, from chapters or AniSkip |
 | `src/screen.rs` | The window inside the app's window that mpv plays in |
 | `src/stream.rs` | Local video server that feeds mpv during a download |
 | `src/titles.rs` | Reads show, season and episode from file names |

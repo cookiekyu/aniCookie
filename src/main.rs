@@ -15,6 +15,7 @@ mod player;
 mod profile;
 mod screen;
 mod settings;
+mod skip;
 mod storage;
 mod stream;
 mod theme;

@@ -27,6 +27,8 @@ pub struct Settings {
     pub expire_days: u32,
     /// Get proper names and posters from AniList.
     pub anilist: bool,
+    /// Ask AniSkip where the songs are in videos whose chapters do not tell.
+    pub aniskip: bool,
     /// Show what you are watching on your Discord profile.
     pub discord: bool,
     /// Look for new versions without being asked.
@@ -56,6 +58,7 @@ impl Default for Settings {
             expire_streams: false,
             expire_days: 14,
             anilist: true,
+            aniskip: true,
             discord: false,
             updates: true,
             theme: "auto".into(),

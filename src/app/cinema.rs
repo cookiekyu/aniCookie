@@ -3,6 +3,7 @@
 use super::*;
 use crate::player::{Control, Kind, Live};
 use crate::screen::{self, Screen};
+use crate::skip::{Part, Song};
 use eframe::egui::{CursorIcon, EmbeddedView, Modifiers, Rect, Stroke, ViewportCommand, pos2, vec2};
 use eframe::wgpu;
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
@@ -11,6 +12,8 @@ use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 const AWAKE: Duration = Duration::from_millis(2000);
 /// A mouse that moves less than this, in points, is lying still.
 const STILL: f32 = 2.0;
+/// How far into a song the skip button stays, in seconds. After that it only shows with the controls.
+const OFFER: f64 = 10.0;
 
 pub(super) struct Cinema {
     control: Control,
@@ -26,6 +29,8 @@ pub(super) struct Cinema {
     fullscreen: bool,
     /// How far the subtitles were moved up to make room for the controls, in percent.
     raised: f64,
+    /// The video that AniSkip was asked about, and what it said.
+    asked: Option<(PathBuf, Vec<Part>)>,
 }
 
 /// What playing inside the app needs to give to mpv.
@@ -56,6 +61,45 @@ pub(super) fn stage(frame: &eframe::Frame) -> Option<isize> {
 }
 
 impl Cinema {
+    fn path(&self, live: &Live) -> Option<PathBuf> {
+        self.stream.clone().or_else(|| live.path.clone())
+    }
+
+    /// The song that is playing now.
+    fn song(&self, live: &Live) -> Option<Part> {
+        let path = self.path(live)?;
+        let found = self.asked.iter().filter(|(of, _)| *of == path).flat_map(|(_, parts)| parts);
+        // Each kind from one place only, or a song would be there twice.
+        let found = found.filter(|p| live.songs.iter().all(|s| s.song != p.song));
+        let now = self.position(live);
+        live.songs.iter().chain(found).find(|p| (p.start..p.end - 1.0).contains(&now)).cloned()
+    }
+
+    /// See-through, so that you still see the video behind it.
+    fn skip_button(&mut self, ui: &Ui, area: Rect, live: &Live) {
+        let song = self.song(live);
+        let key = song.is_some() && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S));
+        let offered = song.as_ref().is_some_and(|s| self.position(live) < s.start + OFFER || self.awake());
+        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("skip shown"), offered, 0.3);
+        let Some(song) = song.filter(|_| shown > 0.0) else { return };
+        let name = if song.song == Song::Opening { "Skip opening" } else { "Skip ending" };
+        let place = Rect::from_min_max(area.max - vec2(28.0 + 150.0, 112.0 + 42.0), area.max - vec2(28.0, 112.0));
+        let button = ui.interact(place, egui::Id::unique("skip"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        let hover = ui.ctx().animate_bool_with_time(egui::Id::unique("skip hover"), button.hovered(), 0.14);
+        let between = |rest: f32, full: f32| egui::lerp(rest..=full, hover) * shown;
+        ui.painter().rect_filled(place, 6, Color32::BLACK.gamma_multiply(between(0.3, 0.8)));
+        let line = Stroke::new(1.0, Color32::WHITE.gamma_multiply(between(0.35, 0.9)));
+        ui.painter().rect_stroke(place, 6, line, egui::StrokeKind::Inside);
+        let font = theme::bold(name, 15.0).color(Color32::PLACEHOLDER);
+        let text = egui::WidgetText::from(font).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+        let color = Color32::WHITE.gamma_multiply(between(0.65, 1.0));
+        ui.painter().galley(place.center() - text.size() / 2.0, text, color);
+        if button.clicked() || key {
+            self.control.jump(song.end.min(live.duration));
+        }
+    }
+
     fn position(&self, live: &Live) -> f64 {
         self.seeking.unwrap_or(live.position)
     }
@@ -173,6 +217,9 @@ impl Cinema {
         let bottom = all.with_min_y(all.bottom() - 92.0);
         self.watch_mouse(ui);
         let started = live.duration > 0.0;
+        if started {
+            self.skip_button(ui, all, &live);
+        }
         if !started {
             let spinner = egui::Spinner::new().size(36.0).color(Color32::WHITE);
             ui.put(Rect::from_center_size(all.center(), vec2(40.0, 40.0)), spinner);
@@ -344,7 +391,7 @@ impl App {
             "--idle=no",
         ];
         let seat = Seat { control: control.clone(), options: options.map(str::to_owned).to_vec() };
-        self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false, raised: 0.0 });
+        self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false, raised: 0.0, asked: None });
         Some(seat)
     }
 
@@ -360,7 +407,39 @@ impl App {
         if !cinema.fullscreen {
             window::edges(ui);
         }
+        self.find_songs(ui.ctx());
         true
+    }
+
+    /// Asks AniSkip about the video that is playing, once, unless its chapters tell enough.
+    fn find_songs(&mut self, ctx: &egui::Context) {
+        let Some(cinema) = &self.cinema else { return };
+        let live = cinema.control.live();
+        let known = |song| live.songs.iter().any(|s| s.song == song);
+        if !self.settings.aniskip || !self.settings.anilist || live.duration <= 0.0 || (known(Song::Opening) && known(Song::Ending)) {
+            return;
+        }
+        let Some(path) = cinema.path(&live).filter(|p| cinema.asked.as_ref().is_none_or(|(of, _)| of != p)) else { return };
+        let Some(guess) = self.library.get(&path).map(titles::guess) else { return };
+        // Both arrive a little later for a new show.
+        let Some(show) = guess.key().and_then(|k| self.shows.get_sure(&k)) else { return };
+        let Some(number) = show.mal else { return };
+        let episode = if show.is_film() { Some(1) } else { guess.episode };
+        // Some count on from the season before; those numbers would lead to another episode.
+        let episode = episode.filter(|e| number > 0 && show.episodes.is_none_or(|all| *e <= all));
+        if let Some(cinema) = &mut self.cinema {
+            cinema.asked = Some((path.clone(), Vec::new()));
+        }
+        if let Some(episode) = episode {
+            // Without an answer there is just no button.
+            self.spawn(ctx, move || Some(Event::Songs { path, parts: skip::look_up(number, episode, live.duration).unwrap_or_default() }));
+        }
+    }
+
+    pub(super) fn songs_found(&mut self, path: PathBuf, parts: Vec<Part>) {
+        if let Some(asked) = self.cinema.as_mut().and_then(|c| c.asked.as_mut()).filter(|(of, _)| *of == path) {
+            asked.1 = parts;
+        }
     }
 
     fn leave_cinema(&mut self, ctx: &egui::Context) {
