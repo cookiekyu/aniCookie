@@ -2,7 +2,7 @@ mod anime;
 mod past;
 mod sync;
 mod watch;
-mod window;
+pub mod window;
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -209,6 +209,8 @@ pub struct App {
     posters_dir: PathBuf,
     fix: Option<Fix>,
     mpv: Option<PathBuf>,
+    /// Unknown until the first frame.
+    place: Option<window::Place>,
 
     server: Server,
     streams_dir: PathBuf,
@@ -291,6 +293,7 @@ impl App {
             posters_dir: dir.join("posters"),
             fix: None,
             mpv: player::find_mpv(),
+            place: None,
             server,
             streams_dir,
             streams: Vec::new(),
@@ -1390,6 +1393,7 @@ impl App {
             self.set_theme(ui.ctx(), p.id);
         }
         ui.add_space(18.0);
+        settings_group(ui, "Window", |ui| self.resolution_setting(ui));
         settings_group(ui, "Downloads", |ui| {
             let d = &mut self.draft;
             ui.label("Download folder");
@@ -1471,11 +1475,17 @@ impl App {
                 self.draft = self.settings.clone();
             }
         });
+        ui.add_space(28.0); // or the buttons touch the edge of the window
     }
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        if let Some(place) = window::Place::of(frame)
+            && self.place.replace(place).is_none()
+        {
+            self.resize_window(ui.ctx());
+        }
         self.handle_events(&ui.ctx().clone());
         self.refresh_shelf(ui.ctx());
         self.send_watched(ui.ctx());

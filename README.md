@@ -77,6 +77,12 @@ Windows between dark and light. The others are Tachibana Hinano (dark and light,
 VSPO! member colour), Catppuccin Mocha and Latte, Dracula, Tokyo Night, Nord, Gruvbox,
 Rosé Pine, One Dark and Monokai. To add one, add its colours to `src/palettes.rs`.
 
+### Resolution
+
+Pick a 16:9 window size under **Settings**, from 1280 × 720 to 3840 × 2160. It applies at
+once, and the app opens at that size from then on. Sizes your monitor has no room for are
+greyed out. You can still drag the edges; the app goes back to your choice next time.
+
 ### Syncing with your AniList account
 
 Sign in once under **Settings**, and finishing an episode updates your AniList list.

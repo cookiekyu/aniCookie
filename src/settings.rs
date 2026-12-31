@@ -24,6 +24,8 @@ pub struct Settings {
     pub anilist: bool,
     /// The `id` of one of the palettes.
     pub theme: String,
+    /// The size of the window when the app opens, in pixels.
+    pub resolution: [u32; 2],
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             default_player: false,
             anilist: true,
             theme: "auto".into(),
+            resolution: [1280, 720],
         }
     }
 }

@@ -52,8 +52,8 @@ fn run() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_decorations(false) // src/app/window.rs takes its place
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 520.0]),
+            .with_inner_size(settings::Settings::load(&dir.join("settings.json")).0.resolution.map(|n| n as f32))
+            .with_min_inner_size(app::window::MIN_SIZE),
         ..Default::default()
     };
     eframe::run_native(NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, &dir)?))))
