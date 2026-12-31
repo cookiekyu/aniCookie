@@ -14,6 +14,31 @@ as with any torrent client.
 | ![The page of a show, with its episodes](docs/screenshots/show.png) | ![New episodes of the shows you follow](docs/screenshots/following.png) |
 | ![Search results from Nyaa](docs/screenshots/search.png) | ![The themes in Settings](docs/screenshots/themes.png) |
 
+## Run
+
+Nothing needs to be built. Download `anicookie.exe` from the
+[Releases page](https://github.com/cookiekyu/aniCookie/releases) and double-click it.
+There is no installer.
+
+### What you need
+
+| | |
+| --- | --- |
+| Windows | 10 or 11, 64-bit |
+| [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) | **Required.** Many computers already have it. Install it if Windows says that `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` or `MSVCP140.dll` was not found. |
+| [mpv](https://mpv.io/installation/) | For **Stream**, and to remember your position, mark episodes as watched and go on to the next one. Searching and downloading work without it. |
+| Internet connection | For Nyaa, AniList and the downloads themselves |
+
+The app finds mpv if `mpv.exe` is in `C:\Program Files\mpv`, on your `PATH`, or installed
+with [Scoop](https://scoop.sh). Start the app again after installing it.
+
+### When you first open it
+
+- Windows may say "Windows protected your PC", because the program is not signed. If you got
+  it from the Releases page above, press **More info**, then **Run anyway**.
+- If Windows Firewall asks, allowing access lets other peers connect to you, which can make
+  downloads faster.
+
 ## Build
 
 Needs Rust, git and Visual Studio 2022 with "Desktop development with C++".
@@ -24,6 +49,18 @@ cargo run --release
 ```
 
 The finished program is `target\release\anicookie.exe`.
+
+### Making a release
+
+```powershell
+.\release.ps1
+```
+
+This puts two files in `target\publish`. Attach both to the release on GitHub:
+
+- `anicookie.exe`, built without your Windows user name in it
+- `THIRD-PARTY-NOTICES.txt`, the licenses of libtorrent and the other libraries in the
+  program, which have to go with it
 
 ## Anime
 
@@ -163,6 +200,7 @@ The last episode, or a film, sets the show to Completed.
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |
 | `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |
+| `release.ps1` | Makes the files for a release |
 
 ## Tests
 
