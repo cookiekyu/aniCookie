@@ -4,6 +4,7 @@ mod account;
 mod anilist;
 mod app;
 mod engine;
+mod history;
 mod library;
 mod nyaa;
 mod player;

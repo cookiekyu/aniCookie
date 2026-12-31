@@ -1,4 +1,5 @@
 mod anime;
+mod past;
 mod sync;
 mod watch;
 
@@ -17,6 +18,7 @@ use egui_extras::{Column, TableBuilder};
 use crate::account::{Account, Watched};
 use crate::anilist::{self, Show, Shows, Update};
 use crate::engine::{Command, EngineHandle, FileEntry, Snapshot, State, TorrentInfo, TorrentStatus, read_torrent};
+use crate::history::{self, History};
 use crate::library::{Finished, Library, StreamSource, Video, is_video, natural};
 use crate::nyaa::{self, CATEGORIES, Client, FILTERS, Release};
 use crate::player::{self, Item, Progress};
@@ -190,6 +192,10 @@ pub struct App {
     hide_watched: Cell<bool>,
     /// The show whose page is open, by `Shelf::id`.
     open: Option<String>,
+    history: History,
+    /// Whether the Watch page shows the history instead of the library.
+    show_history: bool,
+    clearing: bool,
 
     account: Account,
     sync: sync::Sync,
@@ -230,7 +236,8 @@ impl App {
         let (settings, problem) = Settings::load(&settings_path);
         let (mut library, library_problem) = Library::load(dir.join("library.json"));
         let (account, account_problem) = Account::load(dir.join("account.json"));
-        let problem = problem.or(library_problem).or(account_problem);
+        let (history, history_problem) = History::load(dir.join("history.json"), library.watched());
+        let problem = problem.or(library_problem).or(account_problem).or(history_problem);
         let streams_dir = dir.join("streaming");
         let engine = EngineHandle::start(&dir.join("torrents"), &streams_dir, settings.engine_config())?;
         let server = Server::start(engine.commands())?;
@@ -270,6 +277,9 @@ impl App {
             shelf_read: None,
             hide_watched: Cell::new(false),
             open: None,
+            history,
+            show_history: false,
+            clearing: false,
             account,
             sync: Default::default(),
             anilist: Arc::new(anilist::Client::new()),
@@ -782,7 +792,7 @@ impl App {
         if !self.looking_up && !waiting {
             let client = self.anilist.clone();
             let outdated = self.shows.outdated();
-            if let Some((key, guess)) = unknown.or_else(|| self.unknown_watched()) {
+            if let Some((key, guess)) = unknown.or_else(|| self.unknown_watched()).or_else(|| self.unknown_past()) {
                 self.looking_up = true;
                 self.spawn(ctx, move || Some(Event::LookedUp { key, result: client.find(&guess) }));
             } else if !outdated.is_empty() {
@@ -933,6 +943,7 @@ impl App {
                 if theme::nav_link(ui, name, self.tab == tab).clicked() {
                     self.tab = tab;
                     self.open = None;
+                    self.show_history = false;
                     if self.message.as_ref().is_some_and(|m| !m.error) {
                         self.message = None; // hints belong to the page they came from
                     }
@@ -1467,6 +1478,7 @@ impl eframe::App for App {
         self.remove_dialog(ui.ctx());
         self.pick_dialog(ui.ctx());
         self.fix_dialog(ui.ctx());
+        self.clear_dialog(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
@@ -1653,6 +1665,8 @@ pub(crate) mod tests {
         finish(&path);
         wait(&mut app, "deleted", &|a| a.streams.is_empty() && std::fs::read_dir(&folder).unwrap().count() == 0);
         assert!(app.library.streams().next().is_none());
+        let past: Vec<_> = app.history.entries().map(|e| e.path.clone()).collect();
+        assert_eq!(past, [path, second.path], "still in the history");
     }
 
     /// Uses the real site, and saves pictures to `target/screenshots`.
@@ -1812,6 +1826,36 @@ pub(crate) mod tests {
         }
         assert!((15..42).contains(&moving), "the hover effect took {moving} frames");
         save(&mut h, "5-watch.png");
+
+        // The history, with one that is still here and one that was streamed.
+        let (now, day) = (history::now(), 24 * 60 * 60);
+        let past = |path: &Path| Video { path: path.into(), ..Default::default() };
+        let app = h.state_mut();
+        for (path, at) in [(&videos[5].path, 0), (&videos[4].path, now - 9 * day), (&streamed, now - day), (&videos[0].path, now)] {
+            app.history.add(&past(path), at).unwrap();
+        }
+        h.get_by_label("History").click();
+        h.run_steps(45);
+        for label in ["TODAY", "YESTERDAY", "EARLIER", "Blue Box Season 2", "Film"] {
+            h.get_by_label(label);
+        }
+        assert_eq!((h.get_all_by_label("Play again").count(), h.get_all_by_label("Find on Nyaa").count()), (3, 1));
+        save(&mut h, "22-history.png");
+        ctx.set_theme(egui::Theme::Light);
+        h.run_steps(3);
+        save(&mut h, "23-history-light.png");
+        ctx.set_theme(egui::Theme::Dark);
+        h.get_all_by_label("Remove").next().unwrap().click();
+        h.run_steps(3);
+        assert_eq!(h.state().history.entries().len(), 3);
+        h.get_by_label("Clear history").click();
+        h.run_steps(3);
+        save(&mut h, "24-clear-history.png");
+        h.get_by_label("Clear").click();
+        h.run_steps(3);
+        assert_eq!(h.state().history.entries().len(), 0);
+        h.get_by_label("Library").click();
+        h.run_steps(45);
         h.get_by_label("Frieren: Beyond Journey’s End").click();
         h.run_steps(3);
         wait(&mut h, |a| pictures(a, Art::Banner) == 2);

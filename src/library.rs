@@ -126,6 +126,11 @@ impl Library {
         self.videos.iter().rev().filter(|v| v.stream.is_some())
     }
 
+    /// Oldest first.
+    pub fn watched(&self) -> impl Iterator<Item = &Video> {
+        self.videos.iter().filter(|v| v.watched)
+    }
+
     pub fn get(&self, path: &Path) -> Option<&Video> {
         self.videos.iter().find(|v| v.path == path)
     }

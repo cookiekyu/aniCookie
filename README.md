@@ -48,6 +48,14 @@ the app remembers your position, marks episodes as watched and goes on to the
 next one. Without it, videos open in the Windows default player and you mark
 them yourself.
 
+### History
+
+**History** on the Watch page lists what you finished and when, newest first. It
+keeps streamed episodes after their files are deleted. Play an episode again if
+its file is still there, or look the show up on Nyaa. Unticking **Watched** soon
+after ticking it takes the episode off the list again. What you had watched before
+this list existed is under Earlier, as far as the files are still in the library.
+
 ### Names and posters
 
 The Watch page takes proper names, posters, banners and descriptions from
@@ -95,6 +103,7 @@ The last episode, or a film, sets the show to Completed.
 | `src/nyaa.rs` | Search and torrent files from nyaa.si |
 | `src/engine.rs` | Runs libtorrent on its own thread |
 | `src/library.rs` | Downloaded videos, positions and watched marks |
+| `src/history.rs` | What you finished watching, and when |
 | `src/player.rs` | Runs mpv and follows its progress |
 | `src/stream.rs` | Local video server that feeds mpv during a download |
 | `src/titles.rs` | Reads show, season and episode from file names |
@@ -102,6 +111,7 @@ The last episode, or a film, sets the show to Completed.
 | `src/theme.rs` | Colours, fonts and cover cards, after AniList |
 | `src/app/anime.rs` | The Anime page |
 | `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/app/past.rs` | The history on the Watch page |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |

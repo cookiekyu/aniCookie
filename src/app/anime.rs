@@ -206,7 +206,7 @@ impl App {
     }
 
     /// Searches Nyaa for a show and opens the Search page.
-    fn find_on_nyaa(&mut self, ctx: &egui::Context, show: &Show) {
+    pub(super) fn find_on_nyaa(&mut self, ctx: &egui::Context, show: &Show) {
         // Most releases use the Japanese name in Latin letters.
         let mut names = vec![titles::search_text(&show.romaji)];
         names.extend(show.english.as_deref().map(titles::search_text));

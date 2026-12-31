@@ -28,7 +28,13 @@ enum Place {
 impl App {
     /// Call when a video goes from not watched to watched.
     pub(super) fn finished_watching(&mut self, path: &Path) {
-        let Some(video) = self.library.get(path).filter(|_| self.account.is_linked()) else { return };
+        let Some(video) = self.library.get(path).cloned() else { return };
+        if let Err(e) = self.history.add(&video, history::now()) {
+            self.error(format!("{e:#}"));
+        }
+        if !self.account.is_linked() {
+            return;
+        }
         let item = Watched { file: video.name(), group: video.group.clone() };
         if self.account.waiting.contains(&item) {
             return;

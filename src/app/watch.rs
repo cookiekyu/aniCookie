@@ -15,6 +15,8 @@ enum Act {
     /// One episode of a stream.
     DeleteEpisode(Video),
     Fix(Fix),
+    History(bool),
+    Past(past::Act),
 }
 
 impl Shelf {
@@ -108,9 +110,16 @@ impl App {
             });
             self.back_button(ui, page, &mut act);
         } else {
-            egui::ScrollArea::vertical().id_salt("shelves").auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("shelves", self.show_history)).auto_shrink(false).show(ui, |ui| {
                 ui.add_space(28.0);
-                column(ui, |ui| self.shelves(ui, &shelves, &streams, &mut act));
+                column(ui, |ui| {
+                    self.switch(ui, &mut act);
+                    if self.show_history {
+                        self.past(ui, &shelves, &mut |a| act = Some(Act::Past(a)));
+                    } else {
+                        self.shelves(ui, &shelves, &streams, &mut act);
+                    }
+                });
                 ui.add_space(28.0);
             });
         }
@@ -119,7 +128,9 @@ impl App {
         let ctx = ui.ctx().clone();
         match act {
             Some(Act::Open(id)) => self.open = Some(id),
-            Some(Act::Back) => self.open = None,
+            Some(Act::Back) => (self.open, self.show_history) = (None, false),
+            Some(Act::History(show)) => self.show_history = show,
+            Some(Act::Past(act)) => self.past_act(&ctx, act),
             Some(Act::Play(paths)) => self.play(&ctx, &paths),
             Some(Act::Stream(video)) => self.stream_video(&ctx, video),
             Some(Act::Delete(id)) => {
@@ -133,6 +144,8 @@ impl App {
                 self.library_changed();
                 if watched && !before {
                     self.finished_watching(&path);
+                } else if !watched {
+                    self.not_watched(&path);
                 }
             }
             Some(Act::Fix(fix)) => {
@@ -141,6 +154,19 @@ impl App {
             }
             None => {}
         }
+    }
+
+    /// Between the library and the history.
+    fn switch(&self, ui: &mut Ui, act: &mut Option<Act>) {
+        ui.horizontal(|ui| {
+            for (name, history) in [("Library", false), ("History", true)] {
+                let button = if self.show_history == history { theme::primary(name) } else { Button::new(name) };
+                if ui.add(button.min_size(vec2(96.0, 32.0))).clicked() {
+                    *act = Some(Act::History(history));
+                }
+            }
+        });
+        ui.add_space(18.0);
     }
 
     fn art(&self, shelf: &Shelf, art: Art) -> Option<&egui::TextureHandle> {
