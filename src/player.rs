@@ -184,6 +184,81 @@ fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, rep
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Audio,
+    Subtitles,
+}
+
+/// One of the sounds or subtitles that a video comes with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub kind: Kind,
+    pub id: i64,
+    /// Such as "English", if the file says.
+    pub language: Option<String>,
+    /// Different for each track of its kind.
+    pub name: String,
+    pub selected: bool,
+}
+
+/// Reads mpv's `track-list`.
+fn tracks(list: &Value) -> Vec<Track> {
+    let mut found: Vec<Track> = Vec::new();
+    for t in list.as_array().into_iter().flatten() {
+        let kind = match t["type"].as_str() {
+            Some("audio") => Kind::Audio,
+            Some("sub") => Kind::Subtitles,
+            _ => continue,
+        };
+        let Some(id) = t["id"].as_i64() else { continue };
+        let language = t["lang"].as_str().filter(|l| !l.is_empty() && *l != "und").map(language);
+        let title = t["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+        let mut name = match (&language, title) {
+            (Some(l), Some(t)) if t.to_lowercase().contains(&l.to_lowercase()) => t.to_owned(),
+            (Some(l), Some(t)) => format!("{l}: {t}"),
+            (Some(l), None) => l.clone(),
+            (None, Some(t)) => t.to_owned(),
+            (None, None) => format!("Track {id}"),
+        };
+        if found.iter().any(|f| f.kind == kind && f.name == name) {
+            name = format!("{name} ({id})");
+        }
+        found.push(Track { kind, id, language, name, selected: t["selected"] == true });
+    }
+    found
+}
+
+/// The name of a language from its code, such as `jpn` or `pt-BR`.
+fn language(code: &str) -> String {
+    let (main, region) = code.split_once(['-', '_']).unwrap_or((code, ""));
+    let name = match main.to_lowercase().as_str() {
+        "ja" | "jpn" => "Japanese",
+        "en" | "eng" => "English",
+        "zh" | "zho" | "chi" => "Chinese",
+        "ko" | "kor" => "Korean",
+        "es" | "spa" => "Spanish",
+        "pt" | "por" => "Portuguese",
+        "fr" | "fra" | "fre" => "French",
+        "de" | "deu" | "ger" => "German",
+        "it" | "ita" => "Italian",
+        "ru" | "rus" => "Russian",
+        "ar" | "ara" => "Arabic",
+        "id" | "ind" => "Indonesian",
+        "ms" | "msa" | "may" => "Malay",
+        "th" | "tha" => "Thai",
+        "vi" | "vie" => "Vietnamese",
+        "fil" | "tl" | "tgl" => "Filipino",
+        "hi" | "hin" => "Hindi",
+        "pl" | "pol" => "Polish",
+        "tr" | "tur" => "Turkish",
+        "nl" | "nld" | "dut" => "Dutch",
+        "uk" | "ukr" => "Ukrainian",
+        _ => return code.to_owned(),
+    };
+    if region.is_empty() { name.to_owned() } else { format!("{name} ({region})") }
+}
+
 /// How a video that plays inside the app is going.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
@@ -196,6 +271,7 @@ pub struct Live {
     pub volume: f64,
     /// Whether another video follows.
     pub more: bool,
+    pub tracks: Vec<Track>,
     /// mpv is gone.
     pub closed: bool,
 }
@@ -270,6 +346,7 @@ impl Control {
             let (position, duration) = (get("time-pos")?, get("duration")?);
             let (paused, volume) = (get("pause")?, get("volume")?);
             let (at, count) = (get("playlist-pos")?, get("playlist-count")?);
+            let tracks = tracks(&get("track-list")?);
             self.change(|live| {
                 live.title = title.as_str().unwrap_or_default().to_owned();
                 live.path = path.as_str().map(|p| p.replace('/', "\\").into());
@@ -277,6 +354,7 @@ impl Control {
                 live.duration = duration.as_f64().unwrap_or(0.0);
                 live.paused = paused == true;
                 live.volume = volume.as_f64().unwrap_or(live.volume);
+                live.tracks = tracks;
                 live.more = at.as_i64().zip(count.as_i64()).is_some_and(|(at, count)| at + 1 < count);
             });
         }
@@ -359,6 +437,37 @@ mod tests {
         let ended: Vec<_> = seen.iter().filter(|p| p.ended).map(|p| p.path.clone()).collect();
         assert_eq!(ended, [a, b], "{seen:?}");
         assert!(seen.iter().all(|p| p.duration > 3.5), "{seen:?}");
+    }
+
+    #[test]
+    fn names_the_tracks() {
+        let list = json!([
+            { "type": "video", "id": 1, "selected": true },
+            { "type": "audio", "id": 1, "lang": "jpn", "selected": true },
+            { "type": "audio", "id": 2, "lang": "eng", "title": "English Dub" },
+            { "type": "sub", "id": 1, "lang": "eng", "title": "Full Subtitles", "selected": true },
+            { "type": "sub", "id": 2, "lang": "eng", "title": "Full Subtitles" },
+            { "type": "sub", "id": 3, "lang": "pt-BR" },
+            { "type": "sub", "id": 4, "lang": "und" },
+            { "type": "sub", "id": 5, "lang": "xyz", "title": " " },
+        ]);
+        let all = tracks(&list);
+        let names: Vec<_> = all.iter().map(|t| (t.kind, t.id, t.name.as_str(), t.selected)).collect();
+        use Kind::*;
+        assert_eq!(
+            names,
+            [
+                (Audio, 1, "Japanese", true),
+                (Audio, 2, "English Dub", false),
+                (Subtitles, 1, "English: Full Subtitles", true),
+                (Subtitles, 2, "English: Full Subtitles (2)", false),
+                (Subtitles, 3, "Portuguese (BR)", false),
+                (Subtitles, 4, "Track 4", false),
+                (Subtitles, 5, "xyz", false),
+            ]
+        );
+        assert_eq!((all[1].language.as_deref(), all[5].language.as_deref()), (Some("English"), None));
+        assert!(tracks(&Value::Null).is_empty());
     }
 
     /// Uses the real mpv, with no window or sound.

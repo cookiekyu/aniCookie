@@ -1,7 +1,7 @@
 //! Watching inside the app: mpv shows the picture, and the controls are drawn on top of it.
 
 use super::*;
-use crate::player::{Control, Live};
+use crate::player::{Control, Kind, Live};
 use crate::screen::{self, Screen};
 use eframe::egui::{CursorIcon, EmbeddedView, Modifiers, Rect, Stroke, ViewportCommand, pos2, vec2};
 use eframe::wgpu;
@@ -71,6 +71,9 @@ impl Cinema {
     }
 
     fn keys(&mut self, ui: &Ui) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return self.moved = Some(Instant::now()); // the keys are for the menu, which must not vanish
+        }
         let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         let mut any = true;
         if pressed(Key::Space) {
@@ -83,6 +86,10 @@ impl Cinema {
             self.volume(5.0);
         } else if pressed(Key::ArrowDown) {
             self.volume(-5.0);
+        } else if pressed(Key::J) {
+            self.control.send(serde_json::json!(["cycle", "sid"]));
+        } else if pressed(Key::A) {
+            self.control.send(serde_json::json!(["cycle", "aid"]));
         } else if pressed(Key::F) {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
         } else if self.fullscreen && pressed(Key::Escape) {
@@ -124,7 +131,8 @@ impl Cinema {
         EmbeddedView::new(view()).show_in(ui, all);
 
         let video = ui.interact(all, egui::Id::unique("video clicks"), Sense::click());
-        if video.clicked() {
+        // With a menu open, a click only closes that.
+        if video.clicked() && !egui::Popup::is_any_open(ui.ctx()) {
             self.pause();
         }
         if video.double_clicked() {
@@ -197,6 +205,8 @@ impl Cinema {
                 if button(ui, "Hide").on_hover_text("Until you move the mouse. Also with H").clicked() {
                     self.moved = None;
                 }
+                self.track_menu(ui, &live, Kind::Audio);
+                self.track_menu(ui, &live, Kind::Subtitles);
                 ui.add_space(8.0);
                 let mut volume = live.volume;
                 ui.spacing_mut().slider_width = 110.0;
@@ -208,6 +218,41 @@ impl Cinema {
             });
         });
         stop
+    }
+
+    /// Lists what this video has, to switch between.
+    fn track_menu(&self, ui: &mut Ui, live: &Live, kind: Kind) {
+        let (name, property, key, none) = match kind {
+            Kind::Audio => ("Audio", "aid", "A", "This video has no sound"),
+            Kind::Subtitles => ("Subtitles", "sid", "J", "This video has no subtitles to choose"),
+        };
+        let tracks: Vec<_> = live.tracks.iter().filter(|t| t.kind == kind).collect();
+        let selected = tracks.iter().find(|t| t.selected);
+        let narrow = ui.ctx().content_rect().width() < 1150.0;
+        let text = match selected {
+            Some(_) if narrow => name.to_owned(),
+            Some(t) => t.language.as_ref().map_or(name.to_owned(), |l| format!("{name}: {l}")),
+            None if tracks.is_empty() || narrow => name.to_owned(),
+            None => format!("{name}: Off"),
+        };
+        let response = ui.add_enabled(!tracks.is_empty(), Button::new(text)).on_disabled_hover_text(none);
+        let before = selected.map_or(0, |t| t.id as usize);
+        let mut now = before;
+        egui::Popup::menu(&response).show(|ui| {
+            ui.weak(format!("{key} switches to the next one"));
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                if kind == Kind::Subtitles {
+                    theme::choice(ui, &mut now, 0, "Off");
+                }
+                for t in tracks {
+                    theme::choice(ui, &mut now, t.id as usize, &t.name);
+                }
+            });
+        });
+        if now != before {
+            let to = if now == 0 { serde_json::json!("no") } else { serde_json::json!(now) };
+            self.control.send(serde_json::json!(["set_property", property, to]));
+        }
     }
 
     fn seek_bar(&mut self, ui: &mut Ui, area: Rect, live: &Live) {
