@@ -230,13 +230,15 @@ impl App {
 
     /// Returns the names to try.
     pub(super) fn fill_in_search(&mut self, show: &Show, episode: Option<u32>) -> Option<Vec<String>> {
-        // Most releases use the Japanese name in Latin letters.
-        let mut names = vec![titles::search_text(&show.romaji)];
-        names.extend(show.english.as_deref().map(titles::search_text));
+        // The Japanese name in Latin letters is for when nothing is found under the English one.
+        let romaji = titles::search_text(&show.romaji);
+        let mut names: Vec<String> = show.english.as_deref().map(titles::search_text).into_iter().chain([romaji.clone()]).collect();
         self.wanted = Default::default();
         let mut season = [Some(&show.romaji), show.english.as_ref()].into_iter().flatten().find_map(|n| titles::split_season(n).1);
         if let Some(follow) = self.follows.get(show.id) {
-            names = follow.names();
+            // A name you typed yourself goes first.
+            let typed = titles::normal(&follow.name) != titles::normal(&romaji);
+            names.insert(if typed { 0 } else { names.len() }, follow.name.trim().to_owned());
             (self.wanted.group, self.wanted.quality) = (follow.group.clone(), follow.quality);
             season = follow.season;
         }

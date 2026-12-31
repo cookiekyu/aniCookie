@@ -80,7 +80,8 @@ The script puts two files in `target\publish`. Attach both to the release on Git
 The app opens on the Anime page. It lists the anime that is on now, from
 [AniList](https://anilist.co), with the time until the next episode. Use the search
 box to find any other show there. Click a cover to find the
-show on Nyaa. That opens the Search page, where **Open on nyaa.si** shows the same
+show on Nyaa. It searches for the English title from AniList, and for the Japanese one if
+that finds nothing. That opens the Search page, where **Open on nyaa.si** shows the same
 results in your browser.
 
 ### Following shows

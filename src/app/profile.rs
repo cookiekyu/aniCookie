@@ -523,6 +523,24 @@ mod tests {
         assert!(a.wanted.read().is_any(), "only narrowed down for one episode");
     }
 
+    #[test]
+    fn searches_by_the_english_title_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut a = app(&egui::Context::default(), tmp.path(), 26897, "http://127.0.0.1:9");
+        let mut both = Show::from_json(&show(1, "Sousou no Frieren", 12, "")).unwrap();
+        assert_eq!(a.fill_in_search(&both, None).unwrap(), ["Sousou no Frieren"], "it has no English title");
+        both.english = Some("Frieren: Beyond Journey’s End".into());
+        assert_eq!(a.fill_in_search(&both, None).unwrap(), ["Frieren Beyond Journey's End", "Sousou no Frieren"]);
+        assert_eq!(a.query, "Frieren Beyond Journey's End");
+
+        let mut follow = crate::follow::Follow::new(&both, 0);
+        a.follows.set(follow.clone()).unwrap();
+        assert_eq!(a.fill_in_search(&both, None).unwrap(), ["Frieren Beyond Journey's End", "Sousou no Frieren"]);
+        follow.name = "My Name".into();
+        a.follows.set(follow).unwrap();
+        assert_eq!(a.fill_in_search(&both, None).unwrap()[0], "My Name", "typed by hand");
+    }
+
     /// Saves pictures to `target/screenshots`, with made-up numbers and covers from AniList.
     #[test]
     #[ignore = "needs the network and a graphics driver"]

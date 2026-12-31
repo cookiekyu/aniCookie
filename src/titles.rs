@@ -50,7 +50,9 @@ pub fn search_text(title: &str) -> String {
     // What follows the season is usually the name of that season.
     let end = SEASON.find(&title).map(|m| m.start()).filter(|at| *at > 0).unwrap_or(title.len());
     let title = PART.replace(title[..end].trim(), "");
-    let words: String = split_season(&title).0.chars().map(|c| if c.is_alphanumeric() || "'’".contains(c) { c } else { ' ' }).collect();
+    // AniList writes ’ where releases have ', and Nyaa does not treat them as the same.
+    let title = split_season(&title).0.replace('’', "'");
+    let words: String = title.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -190,6 +192,7 @@ mod tests {
             ("Magic Knight Rayearth (2026)", "Magic Knight Rayearth"),
             ("Spy x Family Part 2", "Spy x Family"),
             ("Demons' Crest", "Demons' Crest"),
+            ("Frieren: Beyond Journey’s End", "Frieren Beyond Journey's End"),
             ("Mob Psycho 100 II", "Mob Psycho 100"),
         ] {
             assert_eq!(search_text(title), text);
