@@ -1,0 +1,290 @@
+//! Watching inside the app: mpv shows the picture, and the controls are drawn on top of it.
+
+use super::*;
+use crate::player::{Control, Live};
+use crate::screen::{self, Screen};
+use eframe::egui::{CursorIcon, EmbeddedView, Modifiers, Rect, Stroke, ViewportCommand, pos2, vec2};
+use eframe::wgpu;
+use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+
+/// How long the controls stay after you last moved the mouse.
+const AWAKE: Duration = Duration::from_millis(2500);
+
+pub(super) struct Cinema {
+    control: Control,
+    screen: Screen,
+    /// The file being streamed; downloads are named by mpv.
+    stream: Option<PathBuf>,
+    moved: Instant,
+    /// Where the seek bar is being dragged to.
+    seeking: Option<f64>,
+    fullscreen: bool,
+}
+
+/// What playing inside the app needs to give to mpv.
+pub(super) struct Seat {
+    pub control: Control,
+    pub options: Vec<String>,
+}
+
+fn view() -> egui::Id {
+    egui::Id::unique("video")
+}
+
+/// The app's window, if it can show a video under what the app draws.
+pub(super) fn stage(frame: &eframe::Frame) -> Option<isize> {
+    let state = frame.wgpu_render_state()?;
+    if state.adapter.get_info().backend != wgpu::Backend::Dx12 {
+        return None;
+    }
+    match frame.winit_window()?.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+impl Cinema {
+    fn position(&self, live: &Live) -> f64 {
+        self.seeking.unwrap_or(live.position)
+    }
+
+    fn seek_by(&self, seconds: f64) {
+        self.control.send(serde_json::json!(["seek", seconds, "relative+exact"]));
+    }
+
+    fn pause(&self) {
+        self.control.send(serde_json::json!(["cycle", "pause"]));
+    }
+
+    fn volume(&self, by: f64) {
+        self.control.send(serde_json::json!(["add", "volume", by]));
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+    }
+
+    fn keys(&mut self, ui: &Ui) {
+        let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        let mut any = true;
+        if pressed(Key::Space) {
+            self.pause();
+        } else if pressed(Key::ArrowLeft) {
+            self.seek_by(-5.0);
+        } else if pressed(Key::ArrowRight) {
+            self.seek_by(5.0);
+        } else if pressed(Key::ArrowUp) {
+            self.volume(5.0);
+        } else if pressed(Key::ArrowDown) {
+            self.volume(-5.0);
+        } else if pressed(Key::F) {
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
+        } else if self.fullscreen && pressed(Key::Escape) {
+            self.set_fullscreen(ui.ctx(), false);
+        } else {
+            any = false;
+        }
+        if any {
+            self.moved = Instant::now();
+        }
+    }
+
+    /// Returns whether to stop.
+    fn show(&mut self, ui: &mut Ui) -> bool {
+        let live = self.control.live();
+        self.keys(ui);
+        let all = ui.max_rect();
+        ui.painter().rect_filled(all, 0, Color32::BLACK);
+        EmbeddedView::new(view()).show_in(ui, all);
+
+        let video = ui.interact(all, egui::Id::unique("video clicks"), Sense::click());
+        if video.clicked() {
+            self.pause();
+        }
+        if video.double_clicked() {
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
+        }
+        let c = colors(ui);
+        let top = all.with_max_y(all.top() + 60.0);
+        let bottom = all.with_min_y(all.bottom() - 92.0);
+        let mouse = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))) || i.pointer.any_down(), i.pointer.latest_pos()));
+        if mouse.0 {
+            self.moved = Instant::now();
+        }
+        let on_bar = mouse.1.is_some_and(|at| top.contains(at) || bottom.contains(at));
+        let started = live.duration > 0.0;
+        if !started {
+            let spinner = egui::Spinner::new().size(36.0).color(Color32::WHITE);
+            ui.put(Rect::from_center_size(all.center(), vec2(40.0, 40.0)), spinner);
+        }
+        if started && !live.paused && !on_bar && self.seeking.is_none() && self.moved.elapsed() > AWAKE {
+            ui.ctx().set_cursor_icon(CursorIcon::None);
+            return false;
+        }
+        ui.ctx().request_repaint_after(AWAKE);
+
+        let fill = c.nav.gamma_multiply(0.9);
+        ui.painter().rect_filled(top, 0, fill);
+        ui.painter().rect_filled(bottom, 0, fill);
+        let mut stop = false;
+        let inside = egui::UiBuilder::new().max_rect(top.with_min_x(top.left() + 20.0)).layout(Layout::left_to_right(Align::Center));
+        ui.scope_builder(inside, |ui| {
+            if !self.fullscreen {
+                window::drag(ui, top);
+            }
+            stop = button(ui, "Back").clicked();
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.fullscreen {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    window::buttons(ui);
+                    ui.add_space(16.0);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(theme::bold(&live.title, 15.0).color(c.nav_active)).selectable(false).truncate());
+                });
+            });
+        });
+
+        let line = Rect::from_min_max(pos2(bottom.left() + 20.0, bottom.top() + 6.0), pos2(bottom.right() - 20.0, bottom.top() + 34.0));
+        self.seek_bar(ui, line, &live);
+        let row = Rect::from_min_max(pos2(line.left(), line.bottom()), pos2(line.right(), bottom.bottom() - 8.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            if ui.add(Button::new(if live.paused { "Play" } else { "Pause" }).min_size(vec2(64.0, 0.0))).clicked() {
+                self.pause();
+            }
+            if button(ui, "-10 s").clicked() {
+                self.seek_by(-10.0);
+            }
+            if button(ui, "+10 s").clicked() {
+                self.seek_by(10.0);
+            }
+            if live.more && button(ui, "Next").clicked() {
+                self.control.send(serde_json::json!(["playlist-next"]));
+            }
+            ui.add_space(8.0);
+            let time = format!("{} / {}", clock(self.position(&live)), clock(live.duration));
+            ui.add(egui::Label::new(RichText::new(time).color(c.nav_active)).selectable(false));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, if self.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() {
+                    self.set_fullscreen(ui.ctx(), !self.fullscreen);
+                }
+                ui.add_space(8.0);
+                let mut volume = live.volume;
+                ui.spacing_mut().slider_width = 110.0;
+                let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false));
+                let label = ui.add(egui::Label::new(RichText::new("Volume").color(c.nav_active)).selectable(false));
+                if slider.labelled_by(label.id).changed() {
+                    self.control.send(serde_json::json!(["set_property", "volume", volume.round()]));
+                }
+            });
+        });
+        stop
+    }
+
+    fn seek_bar(&mut self, ui: &mut Ui, area: Rect, live: &Live) {
+        let bar = ui.interact(area, egui::Id::unique("seek bar"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+        let position = self.position(live);
+        bar.widget_info(|| egui::WidgetInfo::slider(true, position, "Position"));
+        if live.duration <= 0.0 {
+            return;
+        }
+        let at = |x: f32| f64::from(((x - area.left()) / area.width()).clamp(0.0, 1.0)) * live.duration;
+        if let Some(mouse) = bar.interact_pointer_pos() {
+            self.seeking = Some(at(mouse.x));
+        }
+        if bar.drag_stopped() || bar.clicked() {
+            if let Some(to) = self.seeking.take() {
+                self.control.jump(to);
+            }
+        } else if !bar.is_pointer_button_down_on() {
+            self.seeking = None;
+        }
+        let c = colors(ui);
+        let thick = if bar.hovered() || bar.dragged() { 6.0 } else { 4.0 };
+        let line = Rect::from_center_size(area.center(), vec2(area.width(), thick));
+        let x = area.left() + area.width() * (self.position(live) / live.duration).clamp(0.0, 1.0) as f32;
+        ui.painter().rect_filled(line, 3, c.nav_text.gamma_multiply(0.45));
+        ui.painter().rect_filled(line.with_max_x(x), 3, c.accent);
+        ui.painter().circle(pos2(x, line.center().y), thick + 2.0, c.accent, Stroke::new(1.5, Color32::WHITE));
+        if let Some(mouse) = bar.hover_pos() {
+            bar.on_hover_text_at_pointer(clock(at(mouse.x)));
+        }
+    }
+}
+
+impl App {
+    /// Makes room for a video in the app's window. `None` if that is not possible, or one is already playing there.
+    pub(super) fn take_seat(&mut self, ctx: &egui::Context, stream: Option<PathBuf>) -> Option<Seat> {
+        if self.cinema.is_some() {
+            return None;
+        }
+        let screen = Screen::new(self.stage?)?;
+        let control = Control::new(ctx.clone());
+        let options = [
+            &format!("--wid={}", screen.id()),
+            "--osc=no",
+            "--osd-level=0",
+            "--osd-bar=no",
+            "--fullscreen=no",
+            "--window-maximized=no",
+            "--keep-open=no",
+            "--idle=no",
+        ];
+        let seat = Seat { control: control.clone(), options: options.map(str::to_owned).to_vec() };
+        self.cinema = Some(Cinema { control, screen, stream, moved: Instant::now(), seeking: None, fullscreen: false });
+        Some(seat)
+    }
+
+    /// Returns whether the video takes the place of the pages.
+    pub(super) fn cinema(&mut self, ui: &mut Ui) -> bool {
+        self.leaving.retain(|c| !c.control.live().closed);
+        let Some(cinema) = &mut self.cinema else { return false };
+        let closed = cinema.control.live().closed;
+        if closed || cinema.show(ui) {
+            self.leave_cinema(ui.ctx());
+            return false;
+        }
+        if !cinema.fullscreen {
+            window::edges(ui);
+        }
+        true
+    }
+
+    fn leave_cinema(&mut self, ctx: &egui::Context) {
+        let Some(mut cinema) = self.cinema.take() else { return };
+        if cinema.fullscreen {
+            cinema.set_fullscreen(ctx, false);
+        }
+        cinema.screen.put(None);
+        cinema.control.send(serde_json::json!(["quit"]));
+        // Its window has to stay until mpv is done with it.
+        self.leaving.push(cinema);
+        ctx.request_repaint();
+    }
+
+    /// Puts the video where the page left room for it.
+    pub(super) fn place_video(&mut self, ctx: &egui::Context, output: &egui::PlatformOutput) {
+        let Some(cinema) = &mut self.cinema else { return };
+        let scale = ctx.pixels_per_point();
+        let place = output.embedded_views.iter().find(|v| v.id == view()).map(|v| {
+            let r = v.visible * scale;
+            [r.left(), r.top(), r.width(), r.height()].map(|n| n.round() as i32)
+        });
+        cinema.screen.put(place);
+    }
+
+    /// The app is closing: keeps the position, and does not leave mpv behind.
+    pub(super) fn close_cinema(&mut self) {
+        let Some(cinema) = self.cinema.take() else { return };
+        let live = cinema.control.live();
+        let path = cinema.stream.clone().or(live.path);
+        if let Some(path) = path.filter(|_| live.duration > 0.0 && !live.closed) {
+            self.library.set_progress(&path, live.position, live.duration, false);
+            self.library_changed();
+        }
+        cinema.control.send(serde_json::json!(["quit"]));
+        screen::wait(Duration::from_secs(3), || cinema.control.live().closed);
+    }
+}

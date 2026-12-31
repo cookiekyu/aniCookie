@@ -13,6 +13,7 @@ mod nyaa;
 mod palettes;
 mod player;
 mod profile;
+mod screen;
 mod settings;
 mod storage;
 mod stream;
@@ -53,7 +54,7 @@ fn run() -> Result<()> {
         bail!("{NAME} is already running.");
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
@@ -62,6 +63,7 @@ fn run() -> Result<()> {
             .with_min_inner_size(app::window::MIN_SIZE),
         ..Default::default()
     };
+    options.wgpu_options.present_above_child_windows = true; // to draw on top of a video
     eframe::run_native(NAME, options, Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, &dir)?))))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     drop(lock);

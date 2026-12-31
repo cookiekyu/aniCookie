@@ -204,6 +204,7 @@ dependencies = [
  "cxx-build",
  "directories",
  "eframe",
+ "egui-wgpu",
  "egui_extras",
  "egui_kittest",
  "image",
@@ -1088,6 +1089,7 @@ dependencies = [
  "type-map",
  "web-time",
  "wgpu",
+ "windows",
  "winit",
 ]
 

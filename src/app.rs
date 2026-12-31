@@ -1,4 +1,5 @@
 mod anime;
+mod cinema;
 mod following;
 mod past;
 mod presence;
@@ -249,6 +250,12 @@ pub struct App {
     /// Streamed torrents; `view.torrents` holds only the ordinary ones.
     streams: Vec<TorrentStatus>,
     playing: HashSet<PathBuf>,
+    /// The app's window, where a video can be shown in it.
+    stage: Option<isize>,
+    /// The video being watched in the app.
+    cinema: Option<cinema::Cinema>,
+    /// Those that mpv is still closing.
+    leaving: Vec<cinema::Cinema>,
     discord: Discord,
     /// What the Discord status is about.
     watching: Option<presence::Watching>,
@@ -342,6 +349,9 @@ impl App {
             streams_dir,
             streams: Vec::new(),
             playing: HashSet::new(),
+            stage: None,
+            cinema: None,
+            leaving: Vec::new(),
             discord: Discord::new(),
             watching: None,
             updates: updates::Updates::new(),
@@ -464,9 +474,10 @@ impl App {
         let url = self.server.url(&source.torrent, source.index);
         let item = Item { path: path.to_owned(), url: Some(url), start: video.resume_at() };
         let (tx, wake) = (self.tx.clone(), ctx.clone());
+        let seat = self.take_seat(ctx, Some(path.to_owned()));
         self.spawn(ctx, move || {
             let path = item.path.clone();
-            let result = player::play(&mpv, &[item], &[], |p| {
+            let result = play_in(seat, &mpv, &[item], |p| {
                 let _ = tx.send(Event::Played(p));
                 wake.request_repaint();
             });
@@ -803,8 +814,9 @@ impl App {
             .map(|p| Item { path: p.clone(), url: None, start: self.library.get(p).and_then(Video::resume_at) })
             .collect();
         let (tx, wake) = (self.tx.clone(), ctx.clone());
+        let seat = self.take_seat(ctx, None);
         self.spawn(ctx, move || {
-            let result = player::play(&mpv, &items, &[], |p| {
+            let result = play_in(seat, &mpv, &items, |p| {
                 let _ = tx.send(Event::Played(p));
                 wake.request_repaint();
             });
@@ -1609,8 +1621,12 @@ impl eframe::App for App {
         {
             self.resize_window(ui.ctx());
         }
+        self.stage = cinema::stage(frame);
         self.refresh_shelf(ui.ctx());
         self.send_watched(ui.ctx());
+        if self.cinema(ui) {
+            return;
+        }
         let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin { left: 28, ..Default::default() });
         egui::Panel::top("tabs").frame(nav).exact_size(60.0).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         self.message_bar(ui);
@@ -1641,6 +1657,21 @@ impl eframe::App for App {
         self.tight_dialog(ui.ctx());
         window::edges(ui); // last, to be on top of what reaches the edges
     }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        self.place_video(ctx, &output.platform_output);
+    }
+
+    fn on_exit(&mut self) {
+        self.close_cinema();
+    }
+}
+
+/// Plays in the app if there is a `seat`, or else in mpv's own window.
+fn play_in(seat: Option<cinema::Seat>, mpv: &Path, items: &[Item], report: impl FnMut(Progress)) -> Result<()> {
+    let Some(seat) = seat else { return player::play(mpv, items, &[], report) };
+    let options: Vec<&str> = seat.options.iter().map(String::as_str).collect();
+    player::play_controlled(mpv, items, &options, &seat.control, report)
 }
 
 /// Runs the searches for what is wanted and keeps what fits.

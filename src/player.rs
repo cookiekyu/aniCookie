@@ -5,10 +5,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use eframe::egui::Context as Ctx;
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
@@ -43,10 +46,26 @@ pub fn find_mpv() -> Option<PathBuf> {
 }
 
 /// Starts mpv with `items` as its playlist and returns once it is closed.
-pub fn play(mpv: &Path, items: &[Item], extra: &[&str], mut report: impl FnMut(Progress)) -> Result<()> {
+pub fn play(mpv: &Path, items: &[Item], extra: &[&str], report: impl FnMut(Progress)) -> Result<()> {
+    play_on(&new_pipe(), mpv, items, extra, report)
+}
+
+/// Like `play`, and does what is asked through `control` meanwhile.
+pub fn play_controlled(mpv: &Path, items: &[Item], extra: &[&str], control: &Control, report: impl FnMut(Progress)) -> Result<()> {
+    let pipe = new_pipe();
+    let (link, to) = (control.clone(), pipe.clone());
+    std::thread::spawn(move || link.run(&to));
+    let result = play_on(&pipe, mpv, items, extra, report);
+    control.change(|live| live.closed = true);
+    result
+}
+
+fn new_pipe() -> String {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let pipe =
-        format!(r"\\.\pipe\anicookie-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    format!(r"\\.\pipe\anicookie-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn play_on(pipe: &str, mpv: &Path, items: &[Item], extra: &[&str], mut report: impl FnMut(Progress)) -> Result<()> {
     let mut command = Command::new(mpv);
     // The app keeps the position itself, so mpv's own memory must not override it.
     command.args(["--resume-playback=no", "--force-window=yes"]).arg(format!("--input-ipc-server={pipe}"));
@@ -65,7 +84,7 @@ pub fn play(mpv: &Path, items: &[Item], extra: &[&str], mut report: impl FnMut(P
         command.arg("--}");
     }
     let mut child = command.spawn().context("Could not start mpv")?;
-    if let Some(connection) = connect(&pipe, &mut child)? {
+    if let Some(connection) = connect(pipe, &mut child)? {
         // Report a stream under the path of its file.
         let resolve = |source: &str| match items.iter().find(|i| i.url.as_deref() == Some(source)) {
             Some(item) => item.path.clone(),
@@ -165,6 +184,126 @@ fn follow(connection: impl std::io::Read, resolve: impl Fn(&str) -> PathBuf, rep
     }
 }
 
+/// How a video that plays inside the app is going.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Live {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub position: f64,
+    /// 0 until it is known.
+    pub duration: f64,
+    pub paused: bool,
+    pub volume: f64,
+    /// Whether another video follows.
+    pub more: bool,
+    /// mpv is gone.
+    pub closed: bool,
+}
+
+/// Steers mpv from the app, over a connection of its own: one that waits for news cannot send.
+#[derive(Clone)]
+pub struct Control {
+    live: Arc<Mutex<Live>>,
+    commands: Sender<Value>,
+    waiting: Arc<Mutex<Receiver<Value>>>,
+    ctx: Ctx,
+}
+
+impl Control {
+    pub fn new(ctx: Ctx) -> Self {
+        let (commands, waiting) = channel();
+        Self { live: Default::default(), commands, waiting: Arc::new(Mutex::new(waiting)), ctx }
+    }
+
+    pub fn live(&self) -> Live {
+        self.live.lock().unwrap().clone()
+    }
+
+    /// A command with its arguments, as a list.
+    pub fn send(&self, command: Value) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Shows the new position at once, instead of the old one until mpv gets there.
+    pub fn jump(&self, to: f64) {
+        self.live.lock().unwrap().position = to;
+        self.send(json!(["seek", to, "absolute+exact"]));
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Live)) {
+        let mut live = self.live.lock().unwrap();
+        let before = live.clone();
+        change(&mut live);
+        if *live != before {
+            drop(live);
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn run(&self, pipe: &str) {
+        let waiting = self.waiting.lock().unwrap();
+        let mut link = loop {
+            if self.live().closed {
+                return;
+            }
+            match OpenOptions::new().read(true).write(true).open(pipe) {
+                Ok(file) => break BufReader::new(file),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let _ = self.serve(&mut link, &waiting); // it ends when mpv closes
+    }
+
+    fn serve(&self, link: &mut BufReader<File>, waiting: &Receiver<Value>) -> Result<()> {
+        ask(link, &json!(["disable_event", "all"]))?;
+        loop {
+            match waiting.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => _ = ask(link, &command)?,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            while let Ok(command) = waiting.try_recv() {
+                ask(link, &command)?;
+            }
+            let mut get = |name: &str| ask(link, &json!(["get_property", name]));
+            let (title, path) = (get("media-title")?, get("path")?);
+            let (position, duration) = (get("time-pos")?, get("duration")?);
+            let (paused, volume) = (get("pause")?, get("volume")?);
+            let (at, count) = (get("playlist-pos")?, get("playlist-count")?);
+            self.change(|live| {
+                live.title = title.as_str().unwrap_or_default().to_owned();
+                live.path = path.as_str().map(|p| p.replace('/', "\\").into());
+                live.position = position.as_f64().unwrap_or(live.position);
+                live.duration = duration.as_f64().unwrap_or(0.0);
+                live.paused = paused == true;
+                live.volume = volume.as_f64().unwrap_or(live.volume);
+                live.more = at.as_i64().zip(count.as_i64()).is_some_and(|(at, count)| at + 1 < count);
+            });
+        }
+    }
+}
+
+/// Sends a command and returns the data of its answer, if any.
+fn ask(link: &mut BufReader<File>, command: &Value) -> Result<Value> {
+    let mut text = json!({ "command": command }).to_string();
+    text.push('\n');
+    link.get_mut().write_all(text.as_bytes())?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if link.read_until(b'\n', &mut line)? == 0 {
+            bail!("mpv closed");
+        }
+        // Anything else is news from before it was turned off.
+        if let Ok(mut answer) = serde_json::from_slice::<Value>(&line)
+            && answer.get("error").is_some()
+            && answer.get("event").is_none()
+        {
+            return Ok(answer["data"].take());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,5 +359,46 @@ mod tests {
         let ended: Vec<_> = seen.iter().filter(|p| p.ended).map(|p| p.path.clone()).collect();
         assert_eq!(ended, [a, b], "{seen:?}");
         assert!(seen.iter().all(|p| p.duration > 3.5), "{seen:?}");
+    }
+
+    /// Uses the real mpv, with no window or sound.
+    #[test]
+    #[ignore = "needs mpv and ffmpeg"]
+    fn real_mpv_is_steered_from_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a clip.mkv");
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=60:size=160x120:rate=10"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let control = Control::new(Ctx::default());
+        let (link, path) = (control.clone(), clip.clone());
+        let playing = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let items = [Item { path, url: None, start: None }];
+            let hidden = ["--no-config", "--vo=null", "--ao=null", "--force-window=no"];
+            play_controlled(&find_mpv().unwrap(), &items, &hidden, &link, |p| seen.push(p)).unwrap();
+            seen
+        });
+        let wait = |what: &str, done: &dyn Fn(&Live) -> bool| {
+            let start = Instant::now();
+            while !done(&control.live()) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{what}: {:?}", control.live());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("started", &|l| l.duration > 59.0 && l.position > 0.0 && l.title == "a clip.mkv" && !l.more);
+        control.send(json!(["cycle", "pause"]));
+        wait("paused", &|l| l.paused);
+        control.jump(30.0); // also works while nothing moves
+        assert_eq!(control.live().position, 30.0);
+        control.send(json!(["set_property", "volume", 40]));
+        wait("quieter", &|l| l.volume == 40.0 && (29.5..30.5).contains(&l.position) && l.path.as_ref() == Some(&clip));
+        control.send(json!(["quit"]));
+        let last = playing.join().unwrap().pop().unwrap();
+        assert!(control.live().closed);
+        assert!(last.now == Now::Closed && !last.ended && (29.5..30.5).contains(&last.position), "{last:?}");
     }
 }
