@@ -7,15 +7,20 @@ use eframe::egui::{CursorIcon, EmbeddedView, Modifiers, Rect, Stroke, ViewportCo
 use eframe::wgpu;
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 
-/// How long the controls stay after you last moved the mouse.
-const AWAKE: Duration = Duration::from_millis(2500);
+/// How long the controls stay after you last did something, wherever the mouse is and also while paused.
+const AWAKE: Duration = Duration::from_millis(2000);
+/// A mouse that moves less than this, in points, is lying still.
+const STILL: f32 = 2.0;
 
 pub(super) struct Cinema {
     control: Control,
     screen: Screen,
     /// The file being streamed; downloads are named by mpv.
     stream: Option<PathBuf>,
-    moved: Instant,
+    /// When you last did something; `None` hides the controls until you do.
+    moved: Option<Instant>,
+    /// Where the mouse was then.
+    mouse: egui::Pos2,
     /// Where the seek bar is being dragged to.
     seeking: Option<f64>,
     fullscreen: bool,
@@ -82,11 +87,31 @@ impl Cinema {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
         } else if self.fullscreen && pressed(Key::Escape) {
             self.set_fullscreen(ui.ctx(), false);
+        } else if pressed(Key::H) {
+            self.moved = if self.awake() { None } else { Some(Instant::now()) };
+            any = false;
         } else {
             any = false;
         }
         if any {
-            self.moved = Instant::now();
+            self.moved = Some(Instant::now());
+        }
+    }
+
+    /// Whether to show the controls.
+    fn awake(&self) -> bool {
+        self.moved.is_some_and(|t| t.elapsed() < AWAKE)
+    }
+
+    fn watch_mouse(&mut self, ui: &Ui) {
+        let (moves, down) = ui.input(|i| {
+            let moves = i.events.iter().filter_map(|e| if let egui::Event::PointerMoved(at) = e { Some(*at) } else { None });
+            (moves.collect::<Vec<_>>(), i.pointer.any_down())
+        });
+        let moved = moves.into_iter().find(|at| at.distance(self.mouse) > STILL);
+        self.mouse = moved.unwrap_or(self.mouse);
+        if moved.is_some() || down {
+            self.moved = Some(Instant::now());
         }
     }
 
@@ -108,17 +133,13 @@ impl Cinema {
         let c = colors(ui);
         let top = all.with_max_y(all.top() + 60.0);
         let bottom = all.with_min_y(all.bottom() - 92.0);
-        let mouse = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_))) || i.pointer.any_down(), i.pointer.latest_pos()));
-        if mouse.0 {
-            self.moved = Instant::now();
-        }
-        let on_bar = mouse.1.is_some_and(|at| top.contains(at) || bottom.contains(at));
+        self.watch_mouse(ui);
         let started = live.duration > 0.0;
         if !started {
             let spinner = egui::Spinner::new().size(36.0).color(Color32::WHITE);
             ui.put(Rect::from_center_size(all.center(), vec2(40.0, 40.0)), spinner);
         }
-        if started && !live.paused && !on_bar && self.seeking.is_none() && self.moved.elapsed() > AWAKE {
+        if started && !self.awake() {
             ui.ctx().set_cursor_icon(CursorIcon::None);
             return false;
         }
@@ -127,6 +148,9 @@ impl Cinema {
         let fill = c.nav.gamma_multiply(0.9);
         ui.painter().rect_filled(top, 0, fill);
         ui.painter().rect_filled(bottom, 0, fill);
+        for (bar, name) in [(top, "top bar"), (bottom, "bottom bar")] {
+            ui.interact(bar, egui::Id::unique(name), Sense::click()); // a near miss must not pause the video
+        }
         let mut stop = false;
         let inside = egui::UiBuilder::new().max_rect(top.with_min_x(top.left() + 20.0)).layout(Layout::left_to_right(Align::Center));
         ui.scope_builder(inside, |ui| {
@@ -169,6 +193,9 @@ impl Cinema {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, if self.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() {
                     self.set_fullscreen(ui.ctx(), !self.fullscreen);
+                }
+                if button(ui, "Hide").on_hover_text("Until you move the mouse. Also with H").clicked() {
+                    self.moved = None;
                 }
                 ui.add_space(8.0);
                 let mut volume = live.volume;
@@ -233,7 +260,7 @@ impl App {
             "--idle=no",
         ];
         let seat = Seat { control: control.clone(), options: options.map(str::to_owned).to_vec() };
-        self.cinema = Some(Cinema { control, screen, stream, moved: Instant::now(), seeking: None, fullscreen: false });
+        self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false });
         Some(seat)
     }
 
