@@ -530,14 +530,10 @@ impl App {
         file.map_or(0.0, |f| (f.done as f64 / f.size.max(1) as f64) as f32)
     }
 
-    /// Deletes the watched videos of a stream, and the whole stream once nothing is left to watch.
+    /// Deletes the watched videos of a stream. It stays listed, to go on with another episode.
     fn tidy_stream(&mut self, torrent: &str) {
         let Some(t) = self.streams.iter().find(|t| t.id == torrent) else { return };
-        let videos = self.stream_videos(t);
-        if videos.iter().all(|v| v.watched) {
-            return self.delete_stream(torrent);
-        }
-        for v in videos.iter().filter(|v| v.watched && v.path.exists()) {
+        for v in self.stream_videos(t).iter().filter(|v| v.watched && v.path.exists()) {
             if let Some(s) = &v.stream {
                 self.engine.send(Command::Discard { id: torrent.into(), index: s.index });
             }
@@ -567,7 +563,7 @@ impl App {
         }
     }
 
-    /// Watched to the end: delete it. Otherwise keep it, but stop using the network.
+    /// Watched to the end: delete the file. Otherwise keep it, but stop using the network.
     fn stream_closed(&mut self, path: &Path, problem: Option<String>) {
         self.playing.remove(path);
         let Some(video) = self.library.get(path).cloned() else { return };
@@ -584,9 +580,12 @@ impl App {
         self.info(format!("Finished {}. Its temporary file is deleted.", video.name()));
     }
 
-    /// Deletes one episode; the rest of its torrent stays.
+    /// Deletes one episode; the rest of its torrent stays, if there is more.
     fn delete_episode(&mut self, video: &Video) {
         let Some(source) = video.stream.as_ref().filter(|s| !self.is_playing(&s.torrent)) else { return };
+        if self.streams.iter().find(|t| t.id == source.torrent).is_some_and(|t| self.stream_videos(t).len() == 1) {
+            return self.delete_stream(&source.torrent);
+        }
         self.library.remove(&video.path);
         self.library_changed();
         self.engine.send(Command::Discard { id: source.torrent.clone(), index: source.index });
@@ -1796,7 +1795,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_stream_is_kept_until_watched_then_deleted() {
+    fn a_stream_stays_listed_but_its_watched_files_go() {
         let tmp = tempfile::tempdir().unwrap();
         let settings = Settings { download_dir: tmp.path().join("files"), port_forwarding: false, port: 26882, ..Default::default() };
         settings.save(&tmp.path().join("settings.json")).unwrap();
@@ -1868,8 +1867,15 @@ pub(crate) mod tests {
         app.library.add_stream(Finished { path: second.path.clone(), group: String::new(), size: second.size }, second.stream.clone().unwrap());
         app.library.set_watched(&second.path, true);
 
-        // Once everything is watched, the whole stream goes.
+        // Once everything is watched it is still listed, also the next time the app starts.
         finish(&path);
+        wait(&mut app, "last one discarded", &|a| !path.exists() && a.streams.len() == 1);
+        assert!(shelf(&app).videos.iter().all(|(v, _)| v.watched));
+        drop(app);
+        let mut app = App::new(&ctx, tmp.path()).unwrap();
+        wait(&mut app, "still listed", &|a| a.streams.len() == 1 && a.view.stream_files.contains_key(&info.id));
+        assert!(shelf(&app).videos.iter().all(|(v, _)| v.watched), "after a restart");
+        app.delete_stream(&info.id);
         wait(&mut app, "deleted", &|a| a.streams.is_empty() && std::fs::read_dir(&folder).unwrap().count() == 0);
         assert!(app.library.streams().next().is_none());
         let past: Vec<_> = app.history.entries().map(|e| e.path.clone()).collect();

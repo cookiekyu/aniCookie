@@ -12,7 +12,10 @@ enum Act {
     Play(Vec<PathBuf>, usize),
     Stream(Video),
     Mark(PathBuf, bool),
-    Delete(String),
+    /// Everything that was streamed of a show.
+    Delete(Vec<String>),
+    /// Looks for the next episode on Nyaa.
+    Find(Show, u32),
     /// One episode of a stream.
     DeleteEpisode(Video),
     Fix(Fix),
@@ -34,6 +37,14 @@ impl Shelf {
 
     fn progress(&self) -> f32 {
         self.videos.iter().map(|(v, _)| played(v)).sum::<f32>() / self.videos.len().max(1) as f32
+    }
+
+    /// The episode after the last one here, if there can be one yet.
+    fn after(&self) -> Option<(&Show, u32)> {
+        let show = self.show.as_ref().filter(|s| !s.is_film())?;
+        let next = self.videos.iter().filter_map(|(_, n)| *n).max()? + 1;
+        let exists = show.episodes.is_none_or(|all| next <= all) && show.next.is_none_or(|(coming, _)| next < coming);
+        exists.then_some((show, next))
     }
 
     /// For example `Resume episode 2`.
@@ -93,13 +104,41 @@ impl App {
         }
     }
 
+    /// The streams, with those of the same show together.
+    pub(super) fn stream_shelves(&self) -> Vec<(Shelf, Vec<TorrentStatus>)> {
+        let mut all: Vec<(Shelf, Vec<TorrentStatus>)> = Vec::new();
+        for t in &self.streams {
+            let shelf = self.stream_shelf(t);
+            let same = |s: &Shelf| match (&s.show, &shelf.show) {
+                (Some(a), Some(b)) => a.id == b.id,
+                (None, None) => s.keys.iter().any(|k| shelf.keys.contains(k)),
+                _ => false,
+            };
+            let Some((into, torrents)) = all.iter_mut().find(|(s, _)| same(s)) else {
+                all.push((shelf, vec![t.clone()]));
+                continue;
+            };
+            torrents.push(t.clone());
+            into.videos.extend(shelf.videos);
+            by_episode(&mut into.videos);
+            into.keys.extend(shelf.keys.into_iter().filter(|k| !into.keys.contains(k)).collect::<Vec<_>>());
+            into.latest = self.library.streams().find_map(|v| into.videos.iter().position(|(w, _)| w.path == v.path));
+            if into.show.is_none()
+                && let Some(name) = into.videos.first().and_then(|(v, _)| titles::guess(v).titles.into_iter().next())
+            {
+                into.title = name;
+            }
+        }
+        all
+    }
+
     pub(super) fn watch_tab(&mut self, ui: &mut Ui) {
         let shelves = std::mem::take(&mut self.shelf);
-        let streams: Vec<(Shelf, TorrentStatus)> = self.streams.iter().map(|t| (self.stream_shelf(t), t.clone())).collect();
+        let streams = self.stream_shelves();
         let open = self.open.clone();
         let is_open = |s: &Shelf| Some(&s.id) == open.as_ref();
-        let stream = streams.iter().find(|(s, _)| is_open(s));
-        let page = stream.map(|(s, t)| (s, Some(t))).or_else(|| shelves.iter().find(|s| is_open(s)).map(|s| (s, None)));
+        let stream = streams.iter().find(|(_, all)| all.iter().any(|t| Some(stream_page(&t.id)) == open));
+        let page = stream.map(|(s, all)| (s, Some(&all[..]))).or_else(|| shelves.iter().find(|s| is_open(s)).map(|s| (s, None)));
         let mut act = None;
         if let Some((shelf, stream)) = page {
             if let Some(show) = &shelf.show {
@@ -134,10 +173,13 @@ impl App {
             Some(Act::Past(act)) => self.past_act(&ctx, act),
             Some(Act::Play(paths, first)) => self.play(&ctx, &paths, first),
             Some(Act::Stream(video)) => self.stream_video(&ctx, video),
-            Some(Act::Delete(id)) => {
+            Some(Act::Delete(ids)) => {
                 self.open = None;
-                self.delete_stream(&id);
+                for id in ids {
+                    self.delete_stream(&id);
+                }
             }
+            Some(Act::Find(show, episode)) => self.find_episode(&ctx, &show, Some(episode)),
             Some(Act::DeleteEpisode(video)) => self.delete_episode(&video),
             Some(Act::Mark(path, watched)) => {
                 let before = self.library.get(&path).is_some_and(|v| v.watched);
@@ -177,22 +219,23 @@ impl App {
         }
     }
 
-    fn shelves(&self, ui: &mut Ui, shelves: &[Shelf], streams: &[(Shelf, TorrentStatus)], act: &mut Option<Act>) {
+    fn shelves(&self, ui: &mut Ui, shelves: &[Shelf], streams: &[(Shelf, Vec<TorrentStatus>)], act: &mut Option<Act>) {
         if !streams.is_empty() {
             ui.horizontal(|ui| {
                 section(ui, "Streaming");
-                ui.weak("Deleted when you finish watching");
+                ui.weak("Each video is deleted when you finish it. The show stays until you delete it.");
             });
             ui.add_space(6.0);
             self.cards(ui, streams.len(), |ui, i, width| {
                 let (shelf, _) = &streams[i];
                 let playing = self.busy(shelf);
-                let next = shelf.videos.get(shelf.next());
-                let mut note = next.map(|(v, n)| video_name(shelf, v, *n)).unwrap_or_default();
+                let done = shelf.left() == 0;
+                let next = shelf.videos.get(shelf.next()).filter(|_| !done);
+                let mut note = next.map_or_else(|| "Watched".into(), |(v, n)| video_name(shelf, v, *n));
                 if let Some(loaded) = next.map(|(v, _)| self.loaded(v)).filter(|l| *l > 0.0 && *l < 1.0) {
                     note += &format!(", {} loaded", percent(loaded));
                 }
-                let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), playing, width);
+                let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), playing || done, width);
                 if clicks.play
                     && let Some((v, _)) = next
                 {
@@ -283,7 +326,7 @@ impl App {
         ui.push_id(&shelf.id, |ui| card.show(ui, width)).inner
     }
 
-    fn show_page(&self, ui: &mut Ui, shelf: &Shelf, stream: Option<&TorrentStatus>, act: &mut Option<Act>) {
+    fn show_page(&self, ui: &mut Ui, shelf: &Shelf, stream: Option<&[TorrentStatus]>, act: &mut Option<Act>) {
         const COVER: egui::Vec2 = vec2(190.0, 270.0);
         const OVERLAP: f32 = 90.0;
         let c = theme::colors(ui);
@@ -357,16 +400,16 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 10.0;
-                    if let Some(t) = stream.filter(|_| shelf.videos.len() > 1) {
+                    if let Some(all) = stream.filter(|_| shelf.videos.len() > 1) {
                         section(ui, "Episodes");
-                        if !t.error.is_empty() {
+                        for t in all.iter().filter(|t| !t.error.is_empty()) {
                             ui.colored_label(ui.visuals().error_fg_color, &t.error);
                         }
                         ui.weak("Each episode downloads when you play it, and is deleted when you finish watching it.");
                         for i in 0..shelf.videos.len() {
-                            self.stream_episode(ui, shelf, i, t, act);
+                            self.stream_episode(ui, shelf, i, all, act);
                         }
-                    } else if let Some(t) = stream {
+                    } else if let Some([t, ..]) = stream {
                         section(ui, "Stream");
                         panel(ui, |ui| self.stream_status(ui, shelf, t));
                     } else {
@@ -392,10 +435,10 @@ impl App {
         }
     }
 
-    fn main_button(&self, ui: &mut Ui, shelf: &Shelf, stream: Option<&TorrentStatus>, width: f32, act: &mut Option<Act>) {
+    fn main_button(&self, ui: &mut Ui, shelf: &Shelf, stream: Option<&[TorrentStatus]>, width: f32, act: &mut Option<Act>) {
         let size = vec2(width, 36.0);
         let Some((v, _)) = shelf.videos.get(shelf.next()) else { return };
-        let Some(t) = stream else {
+        let Some(all) = stream else {
             if ui.add_sized(size, theme::primary(shelf.play_text())).clicked() {
                 *act = Some(shelf.play_from(shelf.next()));
             }
@@ -403,12 +446,22 @@ impl App {
         };
         let playing = self.busy(shelf);
         let text = if playing { "Playing".into() } else { shelf.play_text() };
-        if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, theme::primary(text)).clicked()).inner {
+        // With everything watched, the next one is what you came for.
+        let after = shelf.after().filter(|_| shelf.left() == 0 && !playing);
+        if let Some((show, episode)) = after {
+            let find = theme::primary(format!("Find episode {episode}"));
+            if ui.add_sized(size, find).on_hover_text("Searches Nyaa for it").clicked() {
+                *act = Some(Act::Find(show.clone(), episode));
+            }
+            ui.add_space(8.0);
+        }
+        let play = if after.is_some() { Button::new(text) } else { theme::primary(text) };
+        if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, play).clicked()).inner {
             *act = Some(Act::Stream(v.clone()));
         }
         ui.add_space(8.0);
         if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, Button::new("Delete")).clicked()).inner {
-            *act = Some(Act::Delete(t.id.clone()));
+            *act = Some(Act::Delete(all.iter().map(|t| t.id.clone()).collect()));
         }
     }
 
@@ -416,14 +469,15 @@ impl App {
         shelf.videos.iter().any(|(v, _)| self.playing.contains(&v.path))
     }
 
-    fn stream_episode(&self, ui: &mut Ui, shelf: &Shelf, index: usize, t: &TorrentStatus, act: &mut Option<Act>) {
+    fn stream_episode(&self, ui: &mut Ui, shelf: &Shelf, index: usize, all: &[TorrentStatus], act: &mut Option<Act>) {
         let v = &shelf.videos[index].0;
         let playing = self.playing.contains(&v.path);
         let loaded = self.loaded(v);
         let note = if v.watched && !playing {
             "Watched".into()
         } else if playing && loaded < 1.0 {
-            format!("{} loaded, {}", percent(loaded), rate(t.down_rate.into()))
+            let torrent = v.stream.as_ref().and_then(|s| all.iter().find(|t| t.id == s.torrent));
+            format!("{} loaded, {}", percent(loaded), rate(torrent.map_or(0, |t| t.down_rate.into())))
         } else if loaded > 0.0 && v.resume_at().is_some() || playing {
             format!("{} loaded", percent(loaded))
         } else {
@@ -476,6 +530,10 @@ impl App {
                 ui.add(ProgressBar::new(played(v)).desired_height(6.0));
                 ui.weak(format!("Stopped at {} of {}", clock(at), clock(v.duration)));
             }
+        }
+        if shelf.left() == 0 && !self.busy(shelf) {
+            ui.weak("Watched. The video is deleted; Play again downloads it again.");
+            return;
         }
         if t.error.is_empty() {
             let mut status = format!("{} loaded", percent(t.progress));
@@ -545,5 +603,123 @@ fn video_name(shelf: &Shelf, video: &Video, episode: Option<u32>) -> String {
         (Some(show), Some(n)) if !show.is_film() => format!("Episode {n}"),
         (Some(show), _) if show.is_film() && shelf.videos.len() == 1 => "Film".into(),
         _ => video.name(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player::Now;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use serde_json::json;
+
+    /// A torrent of just one file, as most episodes are. Its contents do not exist.
+    fn torrent(name: &str) -> Vec<u8> {
+        let mut t = format!("d4:infod6:lengthi40000e4:name{}:{name}12:piece lengthi16384e6:pieces60:", name.len()).into_bytes();
+        t.extend([b'x'; 60]);
+        t.extend(b"ee");
+        t
+    }
+
+    fn wait(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
+        for _ in 0..200 {
+            h.step();
+            if done(h.state()) {
+                h.state_mut().message = None;
+                return h.run_steps(3);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[test]
+    fn a_finished_episode_leaves_the_show_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        let settings = Settings { download_dir: dir.join("files"), port_forwarding: false, port: 26897, ..Default::default() };
+        settings.save(&dir.join("settings.json")).unwrap();
+        let mut h = Harness::builder().with_size([1280.0, 1000.0]).with_theme(egui::Theme::Dark).allow_missing_glyphs().build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, &dir).unwrap();
+            app.anilist = Arc::new(anilist::Client::at("http://127.0.0.1:9")); // nobody there
+            app.tab = Tab::Watch;
+            app
+        });
+        let names = [1, 2].map(|n| format!("[Group] Moonlit Road - 0{n} [1080p].mkv"));
+        let show = json!({ "id": 7, "idMal": 70, "title": { "romaji": "Moonlit Road" }, "format": "TV", "status": "FINISHED", "episodes": 3 });
+        let guess = titles::guess(&Video { path: names[0].clone().into(), ..Default::default() });
+        h.state_mut().shows.set(&[guess.key().unwrap()], Show::from_json(&show), false).unwrap();
+
+        let mut paths = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let data = torrent(name);
+            let info = read_torrent(&data).unwrap();
+            let path = h.state_mut().begin_stream(&info.id, &info.name, data, &info.files[0]);
+            wait(&mut h, "listed", |a| a.streams.len() == i + 1 && a.view.stream_files.contains_key(&info.id));
+            std::fs::write(&path, "x").unwrap();
+            let progress = Progress { path: path.clone(), position: 950.0, duration: 1000.0, ended: false, now: Now::Closed };
+            h.state().tx.send(Event::Played(progress)).unwrap();
+            h.state().tx.send(Event::StreamClosed { path: path.clone(), problem: None }).unwrap();
+            wait(&mut h, "its file is deleted", |a| !path.exists() && a.library.get(&path).is_some_and(|v| v.watched));
+            assert_eq!(h.state().streams.len(), i + 1, "still listed");
+            h.get_by_label(&format!("Find episode {}", i + 2));
+            assert!(h.query_all_by_label("Play again").next().is_some());
+            paths.push(path);
+        }
+        let shelves = h.state().stream_shelves();
+        assert_eq!(shelves.len(), 1, "one listing for the show");
+        assert_eq!(shelves[0].0.videos.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [Some(1), Some(2)]);
+        assert_eq!(shelves[0].1.len(), 2);
+        for label in ["Episode 1", "Episode 2"] {
+            h.get_by_label(label);
+        }
+        h.get_by_label("← Library").click();
+        h.run_steps(30);
+        h.get_by_label("Moonlit Road").click();
+        h.run_steps(30);
+        h.get_by_label("Find episode 3");
+
+        // A third one is the last, so there is nothing to look for after it.
+        let shelf = |last: u32| Shelf { videos: vec![(Video::default(), Some(last))], ..h.state().stream_shelves().remove(0).0 };
+        assert_eq!((shelf(2).after().map(|(_, n)| n), shelf(3).after().map(|(_, n)| n)), (Some(3), None));
+
+        h.get_by_label("Delete").click();
+        wait(&mut h, "deleted", |a| a.streams.is_empty());
+        assert!(h.state().library.streams().next().is_none() && h.state().open.is_none());
+    }
+
+    /// Saves pictures to `target/screenshots`.
+    #[test]
+    #[ignore = "needs a graphics driver"]
+    fn finished_stream_pictures() {
+        let _turn = crate::app::tests::drawing();
+        let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/screenshots");
+        std::fs::create_dir_all(&out).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        Settings { download_dir: dir.join("files"), port_forwarding: false, port: 26898, ..Default::default() }.save(&dir.join("settings.json")).unwrap();
+        let mut h = Harness::builder().with_size([1280.0, 720.0]).with_theme(egui::Theme::Dark).build_eframe(move |cc| {
+            let mut app = App::new(&cc.egui_ctx, &dir).unwrap();
+            app.anilist = Arc::new(anilist::Client::at("http://127.0.0.1:9"));
+            app.tab = Tab::Watch;
+            app
+        });
+        let show = json!({ "id": 7, "idMal": 70, "title": { "romaji": "Moonlit Road" }, "format": "TV", "status": "FINISHED", "episodes": 12,
+            "description": "Two friends follow a road that only shows itself at night.", "coverImage": { "color": "#6a4c93" } });
+        h.state_mut().shows.set(&["moonlitroad|1|0".into()], Show::from_json(&show), false).unwrap();
+        for n in 1..=3 {
+            let data = torrent(&format!("[Group] Moonlit Road - 0{n} [1080p].mkv"));
+            let info = read_torrent(&data).unwrap();
+            let path = h.state_mut().begin_stream(&info.id, &info.name, data, &info.files[0]);
+            h.state_mut().library.set_watched(&path, true);
+            wait(&mut h, "listed", |a| a.streams.len() == n && a.view.stream_files.contains_key(&info.id));
+            if n != 2 {
+                h.run_steps(30);
+                h.render().unwrap().save(out.join(format!("50-finished-{n}.png"))).unwrap();
+            }
+        }
+        h.get_by_label("← Library").click();
+        h.run_steps(45);
+        h.render().unwrap().save(out.join("50-finished-list.png")).unwrap();
     }
 }

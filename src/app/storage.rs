@@ -235,7 +235,9 @@ impl App {
             return;
         }
         self.storage.reading = true;
-        let streams: Vec<_> = self.streams.iter().map(|t| (t.id.clone(), PathBuf::from(&t.save_path))).collect();
+        // Finished ones are only listed; there is nothing left to clear.
+        let finished = |t: &&TorrentStatus| self.stream_shelf(t).videos.iter().all(|(v, _)| v.watched);
+        let streams: Vec<_> = self.streams.iter().filter(|t| !finished(t)).map(|t| (t.id.clone(), PathBuf::from(&t.save_path))).collect();
         let videos: Vec<_> = self.library.downloads().map(|v| (v.path.clone(), v.watched)).collect();
         let folders = [self.settings.download_dir.clone(), self.streams_dir.clone()];
         self.spawn(ctx, move || {

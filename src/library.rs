@@ -37,7 +37,7 @@ pub struct Video {
     pub position: f64,
     pub duration: f64,
     pub watched: bool,
-    /// Set for videos that are streamed: temporary, and deleted once watched.
+    /// Set for videos that are streamed: the file is temporary, and deleted once watched.
     pub stream: Option<StreamSource>,
     /// When a stream was last played, in seconds since 1970.
     pub used: u64,

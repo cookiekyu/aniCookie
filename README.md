@@ -130,13 +130,16 @@ screen or go back, and pull any edge or corner to resize it.
 ## Streaming
 
 **Stream** on a search result plays a video in the app while it
-arrives. It needs [mpv](https://mpv.io). Nothing is kept: the files go to a temporary folder and are deleted
+arrives. It needs [mpv](https://mpv.io). The files go to a temporary folder and are deleted
 when you close the player after watching at least 90%. If you stop earlier, they
 stay so you can resume from the Watch page, or press Delete there.
 
+The show itself stays on the Watch page when you finish an episode, with all the episodes you
+streamed of it together. Once you have watched them all, **Find episode 2** looks for the next one on Nyaa. **Delete**
+takes the show off the page.
+
 If the torrent holds several episodes, its page lists them all. Each one downloads
-when you play it and is deleted by itself once watched; the torrent goes when
-everything is watched or you press Delete.
+when you play it and is deleted by itself once watched.
 
 It is still a torrent: you upload to others while watching, it needs disk space
 for the video, and it only plays smoothly if enough seeders are online.
