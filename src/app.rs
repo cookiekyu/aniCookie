@@ -1,4 +1,4 @@
-mod airing;
+mod anime;
 mod watch;
 
 use std::cell::Cell;
@@ -29,8 +29,8 @@ const TABLE_ROW: f32 = 42.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Anime,
     Search,
-    Airing,
     Downloads,
     Watch,
     Settings,
@@ -49,7 +49,8 @@ enum SortBy {
 enum Event {
     /// `query` is the one that was used, and `page` the same search on the website.
     Found { request: u64, query: String, page: String, result: Result<Found> },
-    Airing { page: u32, result: Result<(Vec<Show>, bool)> },
+    /// `search` is empty for the shows that are on now.
+    Anime { search: String, page: u32, result: Result<(Vec<Show>, bool)> },
     Fetched { hash: String, title: String, paused: bool, save_path: PathBuf, result: Result<Vec<u8>> },
     PickedTorrents(Vec<PathBuf>),
     PickedFolder(PathBuf),
@@ -168,7 +169,7 @@ pub struct App {
     results: Option<Found>,
     /// Where the website shows the results.
     results_page: String,
-    airing: airing::Airing,
+    anime: anime::Anime,
     sort: (SortBy, bool),
     /// Info hashes whose torrent file is being fetched.
     fetching: HashSet<String>,
@@ -239,7 +240,7 @@ impl App {
             tx,
             rx,
             view: Snapshot::default(),
-            tab: Tab::Search,
+            tab: Tab::Anime,
             message: problem.map(|text| Message { text, error: true }),
             query: String::new(),
             category: 0,
@@ -250,7 +251,7 @@ impl App {
             asked: String::new(),
             results: None,
             results_page: String::new(),
-            airing: Default::default(),
+            anime: Default::default(),
             sort: (SortBy::Date, true),
             fetching: HashSet::new(),
             magnet: String::new(),
@@ -587,7 +588,7 @@ impl App {
                     }
                 }
                 Event::Found { .. } => {}
-                Event::Airing { page, result } => self.airing_arrived(page, result),
+                Event::Anime { search, page, result } => self.anime_arrived(&search, page, result),
                 Event::Fetched { hash, title, paused, save_path, result } => {
                     self.fetching.remove(&hash);
                     match result {
@@ -904,8 +905,8 @@ impl App {
             ui.label(theme::bold(" Downloader", 19.0).color(theme::NAV_ACTIVE));
             ui.add_space(30.0);
             for (tab, name) in [
+                (Tab::Anime, "Anime"),
                 (Tab::Search, "Search"),
-                (Tab::Airing, "Airing"),
                 (Tab::Watch, "Watch"),
                 (Tab::Downloads, downloads.as_str()),
                 (Tab::Settings, "Settings"),
@@ -959,7 +960,7 @@ impl App {
                 let selected = CATEGORIES[self.category].1;
                 theme::soft(ui, egui::Id::unique("category menu"), |ui, _| egui::ComboBox::from_id_salt("category").width(230.0).selected_text(selected).show_ui(ui, |ui| {
                     for (i, (_, name)) in CATEGORIES.iter().enumerate() {
-                        ui.selectable_value(&mut self.category, i, *name);
+                        theme::choice(ui, &mut self.category, i, name);
                     }
                 }).response).labelled_by(label.id);
             });
@@ -968,7 +969,7 @@ impl App {
                 let selected = FILTERS[self.filter].1;
                 theme::soft(ui, egui::Id::unique("filter menu"), |ui, _| egui::ComboBox::from_id_salt("filter").width(130.0).selected_text(selected).show_ui(ui, |ui| {
                     for (i, (_, name)) in FILTERS.iter().enumerate() {
-                        ui.selectable_value(&mut self.filter, i, *name);
+                        theme::choice(ui, &mut self.filter, i, name);
                     }
                 }).response).labelled_by(label.id);
             });
@@ -1014,7 +1015,7 @@ impl App {
             } else {
                 format!("Nothing found for {}. A season that is still airing is not complete yet.", wanted.text())
             });
-            ui.add(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true));
+            ui.add(theme::Soft(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true)));
             return;
         }
         section(ui, "Results");
@@ -1027,7 +1028,7 @@ impl App {
             } else {
                 format!("{} found", results.len())
             });
-            ui.add(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true));
+            ui.add(theme::Soft(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true)));
         });
 
         let known: HashSet<&str> = self.view.torrents.iter().map(|t| t.id.as_str()).collect();
@@ -1357,20 +1358,20 @@ impl App {
             for (name, value) in [("Download limit", &mut d.download_limit), ("Upload limit", &mut d.upload_limit)] {
                 let label = ui.label(name);
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(value).range(0..=2_000_000).speed(10).suffix(" KiB/s")).labelled_by(label.id);
+                    ui.add(theme::Soft(egui::DragValue::new(value).range(0..=2_000_000).speed(10).suffix(" KiB/s"))).labelled_by(label.id);
                     ui.weak("0 means no limit");
                 });
                 ui.end_row();
             }
 
             let label = ui.label("Downloads at once");
-            ui.add(egui::DragValue::new(&mut d.active_downloads).range(1..=50)).labelled_by(label.id);
+            ui.add(theme::Soft(egui::DragValue::new(&mut d.active_downloads).range(1..=50))).labelled_by(label.id);
             ui.end_row();
 
             ui.label("Seeding");
             ui.horizontal(|ui| {
                 let label = checkbox(ui, &mut d.stop_seeding, "Stop at ratio");
-                ui.add_enabled(d.stop_seeding, egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2)).labelled_by(label.id);
+                ui.add_enabled(d.stop_seeding, theme::Soft(egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2))).labelled_by(label.id);
                 ui.weak("1.00 means you have uploaded as much as you downloaded");
             });
             ui.end_row();
@@ -1397,7 +1398,7 @@ impl App {
             let d = &mut self.draft;
             let label = ui.label("Incoming port");
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut d.port).range(1024..=65535)).labelled_by(label.id);
+                ui.add(theme::Soft(egui::DragValue::new(&mut d.port).range(1024..=65535))).labelled_by(label.id);
                 checkbox(ui, &mut d.port_forwarding, "Ask the router to open it (UPnP)");
             });
             ui.end_row();
@@ -1432,8 +1433,8 @@ impl eframe::App for App {
             if self.tab == Tab::Watch {
                 return self.watch_tab(ui); // its banners reach the edges
             }
-            if self.tab == Tab::Airing {
-                return self.airing_tab(ui);
+            if self.tab == Tab::Anime {
+                return self.anime_tab(ui);
             }
             ui.add_space(28.0);
             column(ui, |ui| match self.tab {
@@ -1650,6 +1651,7 @@ pub(crate) mod tests {
             .build_eframe(|cc| App::new(&cc.egui_ctx, tmp.path()).unwrap());
         let mut search = |season: &str, episode: &str, complete: bool, picture: &str| {
             let app = h.state_mut();
+            app.tab = Tab::Search;
             app.query = "Sousou no Frieren".into();
             app.wanted = WantedFields { season: season.into(), episode: episode.into(), complete };
             app.results = None;
@@ -1703,6 +1705,8 @@ pub(crate) mod tests {
         }
         let save = |h: &mut Harness<'_, App>, name: &str| h.render().unwrap().save(out.join(name)).unwrap();
 
+        assert!(h.state().tab == Tab::Anime, "the first page");
+        h.state_mut().tab = Tab::Search;
         h.state_mut().query = "ubuntu".into();
         h.run_steps(2);
         let ctx = h.ctx.clone();
@@ -1710,7 +1714,7 @@ pub(crate) mod tests {
         wait(&mut h, |a| a.results.is_some());
         save(&mut h, "1-search.png");
         h.get_all_by_label("Download").next().unwrap().hover();
-        h.run_steps(20);
+        h.run_steps(45);
         save(&mut h, "13-hover-result.png");
 
         h.get_all_by_label("Choose files").next().unwrap().click();
@@ -1776,16 +1780,16 @@ pub(crate) mod tests {
         h.get_by_label("Your Name.").hover();
         let mut last = h.render().unwrap();
         let mut moving = 0;
-        for i in 0..20 {
+        for i in 0..45 {
             h.step();
             let now = h.render().unwrap();
             moving += usize::from(now != last);
             last = now;
-            if i == 3 {
+            if i == 10 {
                 save(&mut h, "11-hover-midway.png");
             }
         }
-        assert!((5..15).contains(&moving), "the hover effect took {moving} frames");
+        assert!((15..42).contains(&moving), "the hover effect took {moving} frames");
         save(&mut h, "5-watch.png");
         h.get_by_label("Frieren: Beyond Journey’s End").click();
         h.run_steps(3);
@@ -1795,7 +1799,7 @@ pub(crate) mod tests {
         h.get_by_label("Episode 10");
         save(&mut h, "9-show.png");
         h.get_by_label("Resume 12:34").hover();
-        h.run_steps(20);
+        h.run_steps(45);
         save(&mut h, "12-hover-row.png");
         h.get_by_label("Wrong show?").click();
         h.run_steps(2);

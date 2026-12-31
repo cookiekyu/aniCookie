@@ -423,7 +423,7 @@ impl App {
                 }
                 if !show.page.is_empty() {
                     ui.add_space(10.0);
-                    ui.hyperlink_to("Open on AniList", &show.page);
+                    ui.add(theme::Soft(egui::Hyperlink::from_label_and_url("Open on AniList", &show.page)));
                 }
             });
         }

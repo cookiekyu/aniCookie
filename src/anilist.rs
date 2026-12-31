@@ -254,14 +254,23 @@ impl Client {
         self.ask(&query, json!({ "ids": ids }))
     }
 
-    /// Shows that are on now, 50 at a time from page 1, and whether there are more.
-    pub fn airing(&self, page: u32) -> Result<(Vec<Show>, bool)> {
-        // Without the formats it would list commercials and music videos too.
+    /// Shows that match `search`, or those that are on now if it is empty: 50 at a time from page 1, and whether there are more.
+    pub fn list(&self, search: &str, page: u32) -> Result<(Vec<Show>, bool)> {
+        let (variable, which) = if search.is_empty() {
+            // Without the formats it would list commercials and music videos too.
+            ("", "status:RELEASING,format_in:[TV,TV_SHORT,ONA],sort:POPULARITY_DESC")
+        } else {
+            (",$s:String", "search:$s,sort:[SEARCH_MATCH,POPULARITY_DESC]")
+        };
         let query = format!(
-            "query($page:Int){{Page(page:$page,perPage:50){{pageInfo{{hasNextPage}} media(status:RELEASING,type:ANIME,\
-             isAdult:false,format_in:[TV,TV_SHORT,ONA],sort:POPULARITY_DESC){{{FIELDS}}}}}}}"
+            "query($page:Int{variable}){{Page(page:$page,perPage:50){{pageInfo{{hasNextPage}} \
+             media({which},type:ANIME,isAdult:false){{{FIELDS}}}}}}}"
         );
-        let text = self.send(&query, json!({ "page": page }))?;
+        let mut variables = json!({ "page": page });
+        if !search.is_empty() {
+            variables["s"] = search.into();
+        }
+        let text = self.send(&query, variables)?;
         let answer: Value = serde_json::from_str(&text).context("AniList sent an unreadable answer")?;
         let more = answer["data"]["Page"]["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
         Ok((parse_answer(&text)?, more))

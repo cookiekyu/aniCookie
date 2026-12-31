@@ -18,11 +18,12 @@ cargo run --release
 
 The finished program is `target\release\nyaa-downloader.exe`.
 
-## Airing shows
+## Anime
 
-The Airing page lists the anime that is on now, from [AniList](https://anilist.co),
-with the time until the next episode. **Find on Nyaa** searches for the show and
-opens the Search page, where **Open on nyaa.si** shows the same results in your browser.
+The app opens on the Anime page. It lists the anime that is on now, from
+[AniList](https://anilist.co), with the time until the next episode. Use the search
+box to find any other show there. **Find on Nyaa** searches for the show and opens the
+Search page, where **Open on nyaa.si** shows the same results in your browser.
 
 ## Streaming
 
@@ -79,9 +80,9 @@ names, because renaming them would break seeding. Turn it off under Settings.
 | `src/titles.rs` | Reads show, season and episode from file names |
 | `src/wanted.rs` | Finds a season, an episode or a complete season |
 | `src/theme.rs` | Colours, fonts and cover cards, after AniList |
-| `src/app/airing.rs` | The Airing page |
+| `src/app/anime.rs` | The Anime page |
 | `src/app/watch.rs` | The Watch page and the page of each show |
-| `src/anilist.rs` | Names, posters and airing shows from AniList |
+| `src/anilist.rs` | Names, posters and lists of shows from AniList |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |
 | `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |

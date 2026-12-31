@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use eframe::egui::emath::TSTransform;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, Visuals, pos2, vec2,
@@ -185,21 +186,80 @@ pub fn primary(text: impl Into<String>) -> Button<'static> {
     Button::new(RichText::new(text).color(Color32::WHITE)).fill(DARK.accent)
 }
 
-/// Seconds for a hover effect to fade in or out.
+/// Seconds for hover colours to fade in or out.
 const FADE: f32 = 0.14;
+/// How quickly things spring to a new place, and how soon they stop swinging: at 1 they would not overshoot at all.
+const SPEED: f32 = 24.0;
+const DAMPING: f32 = 0.48;
+/// Where the spring goes while the mouse button is down: smaller than at rest.
+const PRESSED: f32 = -0.6;
 
 /// Moves smoothly between 0 and 1 as `on` changes.
 fn fade(ctx: &egui::Context, id: egui::Id, on: bool) -> f32 {
     egui::emath::easing::cubic_out(ctx.animate_bool_with_time(id, on, FADE))
 }
 
-/// Like `fade`, for things that only know whether the pointer is on them once they are drawn.
-/// `draw` gets the current value and returns whether the pointer is there.
-fn hover<R>(ui: &mut Ui, id: egui::Id, draw: impl FnOnce(&mut Ui, f32) -> (R, bool)) -> R {
+#[derive(Clone, Copy)]
+struct Spring {
+    at: f32,
+    speed: f32,
+}
+
+impl Spring {
+    fn step(&mut self, target: f32, seconds: f32) {
+        let steps = (seconds * 240.0).ceil().max(1.0);
+        let dt = seconds / steps;
+        for _ in 0..steps as usize {
+            self.speed += (SPEED * SPEED * (target - self.at) - 2.0 * DAMPING * SPEED * self.speed) * dt;
+            self.at += self.speed * dt;
+        }
+        if (self.at - target).abs() < 0.005 && self.speed.abs() < 0.1 {
+            *self = Self { at: target, speed: 0.0 };
+        }
+    }
+}
+
+/// Moves to `target` with a small bounce, so it goes a little past it first.
+fn spring(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
+    let (mut spring, last) = ctx.data(|d| d.get_temp(id)).unwrap_or((Spring { at: target, speed: 0.0 }, now));
+    if spring.at != target || spring.speed != 0.0 {
+        if now > last {
+            spring.step(target, dt);
+        }
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, (spring, now)));
+    spring.at
+}
+
+/// Where the spring of something clickable should go.
+fn pull(response: &Response, lit: bool) -> f32 {
+    if response.is_pointer_button_down_on() {
+        PRESSED
+    } else if lit {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// How far a hover effect is.
+#[derive(Clone, Copy)]
+struct Motion {
+    /// From 0 to 1, for colours.
+    lit: f32,
+    /// The same with a bounce, for size and place: it goes past 1, and below 0 when pressed.
+    bounce: f32,
+}
+
+/// For things that only know whether the pointer is on them once they are drawn.
+/// `draw` gets the current motion and returns where its spring should go.
+fn hover<R>(ui: &mut Ui, id: egui::Id, draw: impl FnOnce(&mut Ui, Motion) -> (R, f32)) -> R {
     let seen = id.with("hovered");
-    let before = ui.data(|d| d.get_temp::<bool>(seen)).unwrap_or(false);
-    let t = fade(ui.ctx(), id.with("fade"), before);
-    let (result, now) = draw(ui, t);
+    let before = ui.data(|d| d.get_temp::<f32>(seen)).unwrap_or(0.0);
+    let motion = Motion { lit: fade(ui.ctx(), id.with("fade"), before != 0.0), bounce: spring(ui.ctx(), id.with("spring"), before) };
+    let (result, now) = draw(ui, motion);
     if now != before {
         ui.data_mut(|d| d.insert_temp(seen, now));
         ui.ctx().request_repaint();
@@ -207,9 +267,33 @@ fn hover<R>(ui: &mut Ui, id: egui::Id, draw: impl FnOnce(&mut Ui, f32) -> (R, bo
     result
 }
 
-/// Draws a standard control whose hover colours fade instead of switching.
+/// Moves or resizes what `draw` paints. The layout and the area to click stay as they are.
+fn moved<R>(ui: &mut Ui, draw: impl FnOnce(&mut Ui) -> (R, TSTransform)) -> R {
+    let layer = ui.layer_id();
+    let next = |ui: &Ui| ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    let start = next(ui);
+    let (result, by) = draw(ui);
+    let end = next(ui);
+    if by != TSTransform::IDENTITY {
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            for i in start..end {
+                // The clip area stays, so nothing shows outside its page.
+                list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.transform_after_tessellation = by * s.transform_after_tessellation);
+            }
+        });
+    }
+    result
+}
+
+/// Resizes around the middle of `rect`.
+fn scaled(rect: Rect, scale: f32) -> TSTransform {
+    TSTransform::new(rect.center().to_vec2() * (1.0 - scale), scale)
+}
+
+/// Draws a standard control that lights up and grows with a bounce under the pointer, and shrinks when pressed.
 pub fn soft(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui, f32) -> Response) -> Response {
-    hover(ui, id, |ui, t| {
+    hover(ui, id, |ui, Motion { lit: t, bounce }| {
         let style = ui.style().clone();
         let w = &mut ui.visuals_mut().widgets;
         let (from, to) = (w.inactive, w.hovered);
@@ -219,11 +303,34 @@ pub fn soft(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui, f32) -> Respons
         now.fg_stroke.color = from.fg_stroke.color.lerp_to_gamma(to.fg_stroke.color, t);
         now.bg_stroke = if t > 0.0 { Stroke::new(1.0, to.bg_stroke.color.gamma_multiply(t)) } else { Stroke::NONE };
         (w.inactive, w.hovered) = (now, now);
-        let response = add(ui, t);
+        let response = moved(ui, |ui| {
+            let response = add(ui, t);
+            // Wide controls grow by as many pixels as small ones.
+            let most = (7.0 / response.rect.width().max(1.0)).min(0.07);
+            let by = if bounce == 0.0 { TSTransform::IDENTITY } else { scaled(response.rect, 1.0 + most * bounce) };
+            (response, by)
+        });
         ui.set_style(style);
-        let hovered = response.hovered();
-        (response, hovered)
+        let target = pull(&response, response.hovered());
+        (response, target)
     })
+}
+
+/// Gives any of egui's own controls the same hover effect as the buttons.
+pub struct Soft<W>(pub W);
+
+impl<W: egui::Widget> egui::Widget for Soft<W> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let id = ui.next_auto_id();
+        soft(ui, id, |ui, _| ui.add(self.0))
+    }
+}
+
+/// One line of a drop-down menu.
+pub fn choice(ui: &mut Ui, current: &mut usize, value: usize, text: &str) {
+    if ui.add(Soft(egui::Button::selectable(*current == value, text))).clicked() {
+        *current = value;
+    }
 }
 
 /// egui's button with a soft hover effect.
@@ -288,26 +395,36 @@ pub fn table_row(ui: &mut Ui, x: egui::Rangef, index: usize) {
     let rect = Rect::from_x_y_ranges(x.expand(8.0), ui.max_rect().y_range().expand(gap));
     let visible = Rect::from_x_y_ranges(rect.x_range(), ui.clip_rect().y_range()).intersect(rect);
     let on = ui.is_enabled() && ui.ctx().rect_contains_pointer(ui.layer_id(), visible);
-    let t = fade(ui.ctx(), ui.scope_id().with(("row", index)), on);
+    let id = ui.scope_id().with(("row", index));
+    let t = fade(ui.ctx(), id, on);
+    let bounce = spring(ui.ctx(), id.with("spring"), if on { 1.0 } else { 0.0 });
     let stripe = if index.is_multiple_of(2) { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
     let painter = egui::Painter::new(ui.ctx().clone(), ui.layer_id(), visible);
     painter.rect_filled(rect, 4, stripe);
     painter.rect_filled(rect, 4, c.link.gamma_multiply(0.09 * t));
+    edge(&painter, rect, c.link, t, bounce);
 }
 
-/// A block that lights up under the pointer, with a coloured edge.
+/// The coloured edge of the row under the pointer.
+fn edge(painter: &egui::Painter, rect: Rect, color: Color32, lit: f32, bounce: f32) {
+    if lit > 0.0 && bounce > 0.0 {
+        let edge = Rect::from_center_size(rect.left_center() + vec2(1.5, 0.0), vec2(3.0, rect.height() * 0.75 * bounce));
+        painter.rect_filled(edge, 1, color.gamma_multiply(lit));
+    }
+}
+
+/// A block that lights up under the pointer, with a coloured edge. What is in it moves aside a little.
 pub fn row<R>(ui: &mut Ui, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
     let c = colors(ui);
     let id = ui.next_auto_id();
-    hover(ui, id, |ui, t| {
-        let fill = c.panel.lerp_to_gamma(c.raised, 0.55 * t);
-        let shown = Frame::new().fill(fill).corner_radius(4).inner_margin(margin).show(ui, add);
+    hover(ui, id, |ui, Motion { lit, bounce }| {
+        let fill = c.panel.lerp_to_gamma(c.raised, 0.55 * lit);
+        let shown = Frame::new().fill(fill).corner_radius(4).inner_margin(margin).show(ui, |ui| {
+            moved(ui, |ui| (add(ui), TSTransform::from_translation(vec2(5.0 * bounce, 0.0))))
+        });
         let rect = shown.response.rect;
-        if t > 0.0 {
-            let edge = Rect::from_center_size(rect.left_center() + vec2(1.5, 0.0), vec2(3.0, rect.height() * t));
-            ui.painter().rect_filled(edge, 1, c.link.gamma_multiply(t));
-        }
-        (shown.inner, ui.rect_contains_pointer(rect))
+        edge(ui.painter(), rect, c.link, lit, bounce);
+        (shown.inner, if ui.rect_contains_pointer(rect) { 1.0 } else { 0.0 })
     })
 }
 
@@ -323,9 +440,15 @@ pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
     let lit = fade(ui.ctx(), response.id.with("lit"), response.hovered() || response.has_focus());
     let line = fade(ui.ctx(), response.id.with("line"), active || response.has_focus());
     let color = color.lerp_to_gamma(NAV_ACTIVE, lit.max(line));
-    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
+    let over = spring(ui.ctx(), response.id.with("over"), pull(&response, response.hovered() || response.has_focus()));
+    let open = spring(ui.ctx(), response.id.with("open"), if active { 1.0 } else { 0.0 });
+    moved(ui, |ui| {
+        ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
+        let up = TSTransform::from_translation(vec2(0.0, -2.0 * over));
+        ((), if over == 0.0 { up } else { up * scaled(rect, 1.0 + 0.05 * over) })
+    });
     // Grows from the middle: part of the way when pointed at, fully for the open page.
-    let width = (rect.width() - 28.0) * line.max(0.5 * lit);
+    let width = (rect.width() - 28.0) * open.max(0.5 * over).max(0.0);
     if width > 0.0 {
         let line = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 1.5), vec2(width, 3.0));
         ui.painter().rect_filled(line, 0, NAV_LINE);
@@ -404,8 +527,12 @@ impl Card<'_> {
         let cover = Rect::from_min_size(rect.min, vec2(width, height));
         let lit = response.contains_pointer() || response.has_focus();
         let t = fade(ui.ctx(), response.id.with("lit"), lit);
-        let painter = ui.painter_at(rect.expand(3.0));
+        let bounce = spring(ui.ctx(), response.id.with("spring"), pull(&response, lit));
+        let by = TSTransform::from_translation(vec2(0.0, -4.0 * bounce)) * scaled(cover, 1.0 + 0.035 * bounce);
+        let by = if bounce == 0.0 { TSTransform::IDENTITY } else { by };
+        let painter = ui.painter_at(rect.expand(14.0));
 
+        moved(ui, |_| {
         if let Some(texture) = self.cover {
             cover_zoom(&painter, texture, cover, 4, 1.0 + 0.06 * t);
             painter.rect_filled(cover, 4, Color32::from_black_alpha((70.0 * t) as u8));
@@ -428,6 +555,8 @@ impl Card<'_> {
         if response.has_focus() {
             painter.rect_stroke(cover, 4, Stroke::new(2.0, c.link), StrokeKind::Outside);
         }
+        ((), by)
+        });
 
         let title = c.text.lerp_to_gamma(c.link, t);
         let below = Rect::from_min_max(pos2(rect.left(), cover.bottom() + 8.0), rect.max);
@@ -439,14 +568,16 @@ impl Card<'_> {
         let mut clicks = CardClicks::default();
         if !self.play.is_empty() && (lit || t > 0.0) {
             let center = cover.right_bottom() - vec2(28.0, 32.0);
-            let mut over = 0.0;
+            let (mut over, mut pop) = (0.0, 0.0);
             if lit {
                 let button = ui.interact(Rect::from_center_size(center, Vec2::splat(40.0)), response.id.with("play"), Sense::click());
                 button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.play));
                 over = fade(ui.ctx(), button.id.with("over"), button.hovered());
+                pop = spring(ui.ctx(), button.id.with("spring"), pull(&button, button.hovered()));
                 clicks.play = button.on_hover_text(self.play).clicked();
             }
-            let size = 0.6 + 0.4 * t + 0.1 * over;
+            let size = 0.5 + 0.5 * bounce.max(0.0) + 0.15 * pop;
+            let center = by * center;
             painter.circle_filled(center, 20.0 * size, DARK.accent.lerp_to_gamma(DARK.link, over).gamma_multiply(t));
             triangle(&painter, center, size, Color32::WHITE.gamma_multiply(t));
         }
@@ -468,4 +599,30 @@ fn wrapped(painter: &egui::Painter, text: &str, size: f32, color: Color32, rect:
     let height = galley.size().y;
     painter.galley(Align2::LEFT_TOP.anchor_size(rect.min, galley.size()).min, galley, color);
     height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn springs_go_a_little_too_far_and_settle() {
+        let mut spring = Spring { at: 0.0, speed: 0.0 };
+        let mut path = Vec::new();
+        while (spring.at, spring.speed) != (1.0, 0.0) {
+            spring.step(1.0, 1.0 / 60.0);
+            path.push(spring.at);
+            assert!(path.len() < 40, "still moving after {} frames", path.len());
+        }
+        let most = path.iter().copied().fold(0.0, f32::max);
+        assert!((1.08..1.25).contains(&most), "went to {most}");
+
+        // Slow frames must not make it swing wildly.
+        let mut slow = Spring { at: 0.0, speed: 0.0 };
+        for _ in 0..40 {
+            slow.step(1.0, 0.05);
+            assert!((0.0..1.25).contains(&slow.at));
+        }
+        assert_eq!(slow.at, 1.0);
+    }
 }
