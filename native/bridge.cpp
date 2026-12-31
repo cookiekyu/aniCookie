@@ -1,5 +1,5 @@
 #include "bridge.h"
-#include "nyaa-downloader/src/engine.rs.h"
+#include "anicookie/src/engine.rs.h"
 
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/hex.hpp>

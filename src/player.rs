@@ -37,7 +37,7 @@ pub fn find_mpv() -> Option<PathBuf> {
 pub fn play(mpv: &Path, items: &[Item], extra: &[&str], mut report: impl FnMut(Progress)) -> Result<()> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let pipe =
-        format!(r"\\.\pipe\nyaa-downloader-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        format!(r"\\.\pipe\anicookie-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
     let mut command = Command::new(mpv);
     // The app keeps the position itself, so mpv's own memory must not override it.
     command.args(["--resume-playback=no", "--force-window=yes"]).arg(format!("--input-ipc-server={pipe}"));

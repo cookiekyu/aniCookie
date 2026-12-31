@@ -1,5 +1,5 @@
 {
-  "name": "nyaa-downloader-native",
+  "name": "anicookie-native",
   "version": "0.1.0",
   "dependencies": [ { "name": "libtorrent", "default-features": false } ],
   "builtin-baseline": "76722a1eb383175d39e3e55a12ed675a64d3eb41"

@@ -80,7 +80,7 @@ impl Client {
     pub fn new() -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
-            .user_agent("nyaa-downloader/0.1")
+            .user_agent("anicookie/0.1")
             .build();
         Self { agent: config.into(), last: Mutex::new(None) }
     }

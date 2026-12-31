@@ -1,4 +1,4 @@
-# Nyaa Downloader
+# AniCookie
 
 A Windows desktop app that searches nyaa.si and downloads with a built-in
 [libtorrent](https://libtorrent.org). Written in Rust, with an
@@ -16,7 +16,7 @@ Needs Rust, git and Visual Studio 2022 with "Desktop development with C++".
 cargo run --release
 ```
 
-The finished program is `target\release\nyaa-downloader.exe`.
+The finished program is `target\release\anicookie.exe`.
 
 ## Anime
 
@@ -25,6 +25,11 @@ The app opens on the Anime page. It lists the anime that is on now, from
 box to find any other show there. Click a cover to find the
 show on Nyaa. That opens the Search page, where **Open on nyaa.si** shows the same
 results in your browser.
+
+## The window
+
+There is no title bar. Drag the window by the top bar, double-click it to fill the
+screen or go back, and pull any edge or corner to resize it.
 
 ## Streaming
 
@@ -60,10 +65,17 @@ this list existed is under Earlier, as far as the files are still in the library
 
 The Watch page takes proper names, posters, banners and descriptions from
 [AniList](https://anilist.co) and groups episodes by show. Click a cover to open
-its page. Dark or light follows Windows. It sends only the show name it reads from the file
+its page. It sends only the show name it reads from the file
 or torrent name. Answers are stored, so each show is looked up once. If a match
 is wrong, press **Wrong show?** and pick the right one. Files on disk keep their
 names, because renaming them would break seeding. Turn it off under Settings.
+
+### Themes
+
+Pick one under **Settings**; it applies at once. **AniList** is the default and follows
+Windows between dark and light. The others are Tachibana Hinano (dark and light, after her
+VSPO! member colour), Catppuccin Mocha and Latte, Dracula, Tokyo Night, Nord, Gruvbox,
+Rosé Pine, One Dark and Monokai. To add one, add its colours to `src/palettes.rs`.
 
 ### Syncing with your AniList account
 
@@ -92,8 +104,9 @@ The last episode, or a film, sets the show to Completed.
   column sorting applies to those 75.
 - Downloads and seeding stop when the window closes, and continue the next time it opens.
 - Seeding stops at ratio 1.00 by default. Change it under Settings.
-- Settings and progress are kept in `%LOCALAPPDATA%\nyaa-downloader\data`. Set
-  `NYAA_DOWNLOADER_DIR` to use another folder.
+- Settings and progress are kept in `%LOCALAPPDATA%\anicookie\data`. Set
+  `ANICOOKIE_DIR` to use another folder. Data from when the app was called Nyaa
+  Downloader is moved there the first time it starts.
 
 ## Layout
 
@@ -108,13 +121,16 @@ The last episode, or a film, sets the show to Completed.
 | `src/stream.rs` | Local video server that feeds mpv during a download |
 | `src/titles.rs` | Reads show, season and episode from file names |
 | `src/wanted.rs` | Finds a season, an episode or a complete season |
-| `src/theme.rs` | Colours, fonts and cover cards, after AniList |
+| `src/theme.rs` | Fonts, buttons, animations and cover cards |
+| `src/palettes.rs` | The colours of each theme |
 | `src/app/anime.rs` | The Anime page |
+| `src/app/window.rs` | Moving, resizing and closing the window, which has no title bar |
 | `src/app/watch.rs` | The Watch page and the page of each show |
 | `src/app/past.rs` | The history on the Watch page |
 | `src/app/sync.rs` | Sends finished episodes to your AniList list |
 | `src/account.rs` | The AniList sign-in, and what an episode changes on a list |
 | `src/anilist.rs` | Names, posters and lists of shows from AniList |
+| `src/moving.rs` | Takes over the data from the old name |
 | `src/settings.rs` | Settings file |
 | `native/` | C++ layer between Rust and libtorrent |
 | `setup.ps1`, `vcpkg.json`, `triplets/` | How libtorrent is built |

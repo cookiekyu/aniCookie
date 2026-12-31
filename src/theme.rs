@@ -9,60 +9,37 @@ use eframe::egui::{
     RichText, Sense, Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2, Visuals, pos2, vec2,
 };
 
-pub struct Colors {
-    pub background: Color32,
-    pub panel: Color32,
-    pub raised: Color32,
-    pub nav: Color32,
-    pub text: Color32,
-    pub strong: Color32,
-    pub weak: Color32,
-    pub link: Color32,
-    /// Behind white text.
-    pub accent: Color32,
-    pub good: Color32,
-    pub bad: Color32,
+use crate::palettes::{self, Colors, PALETTES, Palette};
+
+/// Where the chosen theme's colours are kept. Nothing is there for a theme that follows Windows.
+fn chosen() -> egui::Id {
+    egui::Id::unique("palette")
 }
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
-const DARK: Colors = Colors {
-    background: rgb(11, 22, 34),
-    panel: rgb(21, 31, 46),
-    raised: rgb(30, 42, 56),
-    nav: rgb(21, 34, 50),
-    text: rgb(159, 173, 189),
-    strong: rgb(224, 233, 242),
-    weak: rgb(133, 150, 165),
-    link: rgb(61, 180, 242),
-    accent: rgb(43, 108, 210),
-    good: rgb(123, 213, 85),
-    bad: rgb(240, 110, 130),
-};
-
-const LIGHT: Colors = Colors {
-    background: rgb(237, 241, 245),
-    panel: rgb(250, 250, 250),
-    raised: rgb(221, 230, 238),
-    nav: rgb(43, 45, 66),
-    text: rgb(80, 98, 118),
-    strong: rgb(33, 45, 59),
-    weak: rgb(96, 113, 132),
-    link: rgb(12, 112, 178),
-    accent: rgb(43, 108, 210),
-    good: rgb(46, 125, 35),
-    bad: rgb(200, 40, 70),
-};
-
-/// The navigation bar is dark in both themes.
-pub const NAV_TEXT: Color32 = rgb(160, 177, 197);
-pub const NAV_ACTIVE: Color32 = rgb(240, 246, 252);
-pub const NAV_LINE: Color32 = rgb(61, 180, 242);
 
 pub fn colors(ui: &Ui) -> &'static Colors {
-    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+    let default = &PALETTES[0];
+    let by_windows = if ui.visuals().dark_mode { default.colors } else { default.light.unwrap_or(default.colors) };
+    ui.data(|d| d.get_temp(chosen())).unwrap_or(by_windows)
+}
+
+/// Switches to a theme from `PALETTES`, from the next frame on.
+pub fn choose(ctx: &egui::Context, id: &str) {
+    let p = palettes::find(id);
+    if let Some(light) = p.light {
+        ctx.data_mut(|d| d.remove::<&'static Colors>(chosen()));
+        ctx.set_visuals_of(Theme::Dark, visuals(Theme::Dark, p.colors));
+        ctx.set_visuals_of(Theme::Light, visuals(Theme::Light, light));
+        ctx.set_theme(egui::ThemePreference::System);
+    } else {
+        let theme = if is_dark(p.colors) { Theme::Dark } else { Theme::Light };
+        ctx.data_mut(|d| d.insert_temp(chosen(), p.colors));
+        ctx.set_visuals_of(theme, visuals(theme, p.colors));
+        ctx.set_theme(theme); // the window's title bar follows this
+    }
+}
+
+fn is_dark(c: &Colors) -> bool {
+    c.background.intensity() < 0.5
 }
 
 fn bold_family() -> FontFamily {
@@ -73,11 +50,10 @@ pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(FontId::new(size, bold_family()))
 }
 
-pub fn apply(ctx: &egui::Context) {
+/// Call once at the start.
+pub fn apply(ctx: &egui::Context, id: &str) {
     ctx.set_fonts(fonts());
-    for (theme, c) in [(Theme::Dark, &DARK), (Theme::Light, &LIGHT)] {
-        ctx.set_visuals_of(theme, visuals(theme, c));
-    }
+    choose(ctx, id);
     ctx.all_styles_mut(|s| {
         s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
@@ -101,7 +77,7 @@ fn visuals(theme: Theme, c: &Colors) -> Visuals {
     v.error_fg_color = c.bad;
     v.weak_text_color = Some(c.weak);
     v.selection.bg_fill = c.accent;
-    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.selection.stroke = Stroke::new(1.0, c.on_accent);
     let w = &mut v.widgets;
     for (state, fill, text) in [
         (&mut w.noninteractive, c.panel, c.text),
@@ -183,7 +159,7 @@ pub fn section(ui: &mut Ui, title: &str) -> Response {
 }
 
 pub fn primary(text: impl Into<String>) -> Button<'static> {
-    Button::new(RichText::new(text).color(Color32::WHITE)).fill(DARK.accent)
+    Button { primary: true, ..Button::new(text.into()) }
 }
 
 /// Seconds for hover colours to fade in or out.
@@ -337,11 +313,13 @@ pub fn choice(ui: &mut Ui, current: &mut usize, value: usize, text: &str) {
 pub struct Button<'a> {
     button: egui::Button<'a>,
     fill: Option<Color32>,
+    /// In the accent colour.
+    primary: bool,
 }
 
 impl<'a> Button<'a> {
     pub fn new(content: impl egui::IntoAtoms<'a>) -> Self {
-        Self { button: egui::Button::new(content), fill: None }
+        Self { button: egui::Button::new(content), fill: None, primary: false }
     }
 
     pub fn fill(mut self, color: Color32) -> Self {
@@ -369,8 +347,15 @@ impl egui::Widget for Button<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let id = ui.next_auto_id();
         soft(ui, id, |ui, t| {
-            let button = match self.fill {
-                Some(color) => self.button.fill(color.lerp_to_gamma(DARK.link, 0.35 * t)),
+            let c = colors(ui);
+            if self.primary {
+                let w = &mut ui.visuals_mut().widgets;
+                for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.noninteractive] {
+                    state.fg_stroke.color = c.on_accent;
+                }
+            }
+            let button = match self.fill.or(self.primary.then_some(c.accent)) {
+                Some(color) => self.button.fill(color.lerp_to_gamma(c.link, 0.35 * t)),
                 None => self.button,
             };
             ui.add(button)
@@ -433,13 +418,14 @@ pub fn field(text: &mut String) -> egui::TextEdit<'_> {
 }
 
 pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
-    let color = NAV_TEXT;
+    let c = colors(ui);
+    let color = c.nav_text;
     let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(14.0, bold_family()), color);
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, ui.available_height()), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
     let lit = fade(ui.ctx(), response.id.with("lit"), response.hovered() || response.has_focus());
     let line = fade(ui.ctx(), response.id.with("line"), active || response.has_focus());
-    let color = color.lerp_to_gamma(NAV_ACTIVE, lit.max(line));
+    let color = color.lerp_to_gamma(c.nav_active, lit.max(line));
     let over = spring(ui.ctx(), response.id.with("over"), pull(&response, response.hovered() || response.has_focus()));
     let open = spring(ui.ctx(), response.id.with("open"), if active { 1.0 } else { 0.0 });
     moved(ui, |ui| {
@@ -451,9 +437,41 @@ pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
     let width = (rect.width() - 28.0) * open.max(0.5 * over).max(0.0);
     if width > 0.0 {
         let line = Rect::from_center_size(rect.center_bottom() - vec2(0.0, 1.5), vec2(width, 3.0));
-        ui.painter().rect_filled(line, 0, NAV_LINE);
+        ui.painter().rect_filled(line, 0, c.nav_line);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum WindowButton {
+    Minimize,
+    Close,
+}
+
+/// As tall as the navigation bar, for its corner.
+pub fn window_button(ui: &mut Ui, kind: WindowButton) -> Response {
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, ui.available_height()), Sense::click());
+    let (name, fill, over) = match kind {
+        WindowButton::Minimize => ("Minimize", c.nav.lerp_to_gamma(c.nav_text, 0.2), c.nav_active),
+        WindowButton::Close => ("Close window", Color32::from_rgb(196, 43, 28), Color32::WHITE),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let lit = response.hovered() || response.has_focus();
+    let t = fade(ui.ctx(), response.id.with("lit"), lit);
+    let bounce = spring(ui.ctx(), response.id.with("spring"), pull(&response, lit));
+    ui.painter().rect_filled(rect, 0, fill.gamma_multiply(t));
+    let line = Stroke::new(1.3, c.nav_text.lerp_to_gamma(over, t));
+    let r = 5.0 * (1.0 + 0.2 * bounce);
+    let line_to = |a: Vec2, b: Vec2| _ = ui.painter().line_segment([rect.center() + a * r, rect.center() + b * r], line);
+    match kind {
+        WindowButton::Minimize => line_to(vec2(-1.0, 0.0), vec2(1.0, 0.0)),
+        WindowButton::Close => {
+            line_to(vec2(-1.0, -1.0), vec2(1.0, 1.0));
+            line_to(vec2(-1.0, 1.0), vec2(1.0, -1.0));
+        }
+    }
+    response
 }
 
 /// Paints a picture so that it fills `rect`, cutting off what does not fit.
@@ -545,7 +563,7 @@ impl Card<'_> {
         if self.progress > 0.0 {
             let bar = Rect::from_min_max(pos2(cover.left(), cover.bottom() - 5.0), cover.max);
             painter.rect_filled(bar, 0, Color32::from_black_alpha(170));
-            painter.rect_filled(bar.with_max_x(bar.left() + bar.width() * self.progress.min(1.0)), 0, DARK.link);
+            painter.rect_filled(bar.with_max_x(bar.left() + bar.width() * self.progress.min(1.0)), 0, c.link);
         }
         if let Some(badge) = self.badge {
             let galley = painter.layout_no_wrap(badge, FontId::new(12.0, bold_family()), Color32::WHITE);
@@ -569,10 +587,10 @@ impl Card<'_> {
 
         if !self.hint.is_empty() && t > 0.0 {
             moved(ui, |_| {
-                let galley = painter.layout_no_wrap(self.hint.to_owned(), FontId::new(14.0, bold_family()), Color32::WHITE);
+                let galley = painter.layout_no_wrap(self.hint.to_owned(), FontId::new(14.0, bold_family()), c.on_accent);
                 let pill = Rect::from_center_size(cover.center(), galley.size() + vec2(28.0, 16.0));
-                painter.rect_filled(pill, 5, DARK.accent.gamma_multiply(t));
-                painter.galley_with_override_text_color(pill.center() - galley.size() / 2.0, galley, Color32::WHITE.gamma_multiply(t));
+                painter.rect_filled(pill, 5, c.accent.gamma_multiply(t));
+                painter.galley_with_override_text_color(pill.center() - galley.size() / 2.0, galley, c.on_accent.gamma_multiply(t));
                 ((), by * scaled(pill, 0.7 + 0.3 * bounce.max(0.0)))
             });
         }
@@ -590,11 +608,74 @@ impl Card<'_> {
             }
             let size = 0.5 + 0.5 * bounce.max(0.0) + 0.15 * pop;
             let center = by * center;
-            painter.circle_filled(center, 20.0 * size, DARK.accent.lerp_to_gamma(DARK.link, over).gamma_multiply(t));
-            triangle(&painter, center, size, Color32::WHITE.gamma_multiply(t));
+            painter.circle_filled(center, 20.0 * size, c.accent.lerp_to_gamma(c.link, over).gamma_multiply(t));
+            triangle(&painter, center, size, c.on_accent.gamma_multiply(t));
         }
         clicks.open = response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !clicks.play;
         clicks
+    }
+}
+
+/// Small pictures of every theme. Returns the one you press.
+pub fn picker(ui: &mut Ui, current: &str) -> Option<&'static Palette> {
+    const SPACE: f32 = 16.0;
+    let per_row = (((ui.available_width() + SPACE) / (180.0 + SPACE)) as usize).max(2);
+    let width = ((ui.available_width() + SPACE) / per_row as f32 - SPACE).floor();
+    let current = palettes::find(current).id;
+    let mut pressed = None;
+    ui.spacing_mut().item_spacing = vec2(SPACE, 14.0);
+    for row in PALETTES.chunks(per_row) {
+        ui.horizontal(|ui| {
+            for p in row {
+                if sample(ui, p, width, p.id == current).clicked() {
+                    pressed = Some(p);
+                }
+            }
+        });
+    }
+    pressed
+}
+
+fn sample(ui: &mut Ui, p: &Palette, width: f32, active: bool) -> Response {
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 118.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, p.name));
+    let lit = response.hovered() || response.has_focus();
+    let t = fade(ui.ctx(), response.id.with("lit"), lit);
+    let bounce = spring(ui.ctx(), response.id.with("spring"), pull(&response, lit));
+    let window = rect.with_max_y(rect.bottom() - 26.0);
+    moved(ui, |ui| {
+        small_window(ui.painter(), window, p.colors);
+        if let Some(light) = p.light {
+            small_window(&ui.painter().with_clip_rect(window.with_min_x(window.center().x).intersect(ui.clip_rect())), window, light);
+        }
+        let line = if active { Stroke::new(2.0, c.accent) } else { Stroke::new(1.0, c.raised.lerp_to_gamma(c.link, t)) };
+        ui.painter().rect_stroke(window, 5, line, StrokeKind::Outside);
+        ((), if bounce == 0.0 { TSTransform::IDENTITY } else { scaled(window, 1.0 + 0.035 * bounce) })
+    });
+    let color = if active { c.strong } else { c.text.lerp_to_gamma(c.strong, t) };
+    wrapped(ui.painter(), p.name, 13.0, color, rect.with_min_y(window.bottom() + 7.0), 1);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if p.light.is_some() { response.on_hover_text("Dark or light, as in Windows") } else { response }
+}
+
+/// The app in a theme's colours, much simplified.
+fn small_window(painter: &egui::Painter, rect: Rect, c: &Colors) {
+    let part = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
+    let width = rect.width();
+    painter.rect_filled(rect, 5, c.background);
+    painter.rect_filled(part(0.0, 0.0, width, 16.0), CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, c.nav);
+    // Everything is there twice, because one theme shows half of its dark and half of its light side.
+    for x in [0.0, width / 2.0] {
+        painter.rect_filled(part(x + 10.0, 6.0, 18.0, 4.0), 2, c.nav_active);
+        painter.rect_filled(part(x + 34.0, 6.0, 18.0, 4.0), 2, c.nav_text);
+        painter.rect_filled(part(x + 10.0, 14.0, 18.0, 2.0), 0, c.nav_line);
+        painter.rect_filled(part(x + 10.0, 26.0, width / 2.0 - 18.0, 56.0), 3, c.panel);
+        painter.rect_filled(part(x + 17.0, 34.0, 44.0, 4.0), 2, c.strong);
+        painter.rect_filled(part(x + 17.0, 43.0, 32.0, 4.0), 2, c.weak);
+        painter.rect_filled(part(x + 17.0, 52.0, 24.0, 4.0), 2, c.link);
+        painter.rect_filled(part(x + 17.0, 64.0, 28.0, 11.0), 3, c.accent);
+        painter.rect_filled(part(x + 49.0, 64.0, 18.0, 11.0), 3, c.raised);
     }
 }
 

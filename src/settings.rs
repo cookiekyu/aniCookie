@@ -22,6 +22,8 @@ pub struct Settings {
     pub default_player: bool,
     /// Get proper names and posters from AniList.
     pub anilist: bool,
+    /// The `id` of one of the palettes.
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -40,6 +42,7 @@ impl Default for Settings {
             port_forwarding: true,
             default_player: false,
             anilist: true,
+            theme: "auto".into(),
         }
     }
 }

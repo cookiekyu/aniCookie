@@ -24,7 +24,7 @@ fn main() {
         .define("NOMINMAX", None)
         .define("WIN32_LEAN_AND_MEAN", None)
         .warnings(false)
-        .compile("nyaa_bridge");
+        .compile("anicookie_bridge");
 
     println!("cargo:rustc-link-search=native={}", lib.display());
     // libtorrent first, then whatever it needs (OpenSSL, try_signal, Boost).

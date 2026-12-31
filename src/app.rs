@@ -2,6 +2,7 @@ mod anime;
 mod past;
 mod sync;
 mod watch;
+mod window;
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -231,9 +232,9 @@ struct Removal {
 
 impl App {
     pub fn new(ctx: &egui::Context, dir: &Path) -> Result<Self> {
-        theme::apply(ctx);
         let settings_path = dir.join("settings.json");
         let (settings, problem) = Settings::load(&settings_path);
+        theme::apply(ctx, &settings.theme);
         let (mut library, library_problem) = Library::load(dir.join("library.json"));
         let (account, account_problem) = Account::load(dir.join("account.json"));
         let (history, history_problem) = History::load(dir.join("history.json"), library.watched());
@@ -924,14 +925,17 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        window::drag(ui, ui.max_rect().with_min_x(0.0)); // before what is on it, so that stays clickable
         ui.horizontal_centered(|ui| {
             let count = self.view.torrents.len();
             let downloads = if count == 0 { "Downloads".into() } else { format!("Downloads ({count})") };
             let unsure = self.unsure();
             let settings = if unsure == 0 { "Settings".into() } else { format!("Settings ({unsure})") };
+            let c = colors(ui);
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(theme::bold("Nyaa", 19.0).color(theme::NAV_LINE));
-            ui.label(theme::bold(" Downloader", 19.0).color(theme::NAV_ACTIVE));
+            // Not selectable, so the window can be dragged by them.
+            ui.add(egui::Label::new(theme::bold("Ani", 19.0).color(c.nav_line)).selectable(false));
+            ui.add(egui::Label::new(theme::bold("Cookie", 19.0).color(c.nav_active)).selectable(false));
             ui.add_space(30.0);
             for (tab, name) in [
                 (Tab::Anime, "Anime"),
@@ -950,11 +954,13 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                window::buttons(ui);
+                ui.add_space(16.0);
                 let all = || self.view.torrents.iter().chain(&self.streams);
                 let down: i64 = all().map(|t| i64::from(t.down_rate)).sum();
                 let up: i64 = all().map(|t| i64::from(t.up_rate)).sum();
                 let speed = format!("Down {}   Up {}", rate(down), rate(up));
-                ui.label(RichText::new(speed).color(theme::NAV_TEXT));
+                ui.add(egui::Label::new(RichText::new(speed).color(c.nav_text)).selectable(false));
             });
         });
     }
@@ -1367,8 +1373,23 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
     }
 
+    /// Applies at once and is saved by itself, unlike the settings with a Save button.
+    fn set_theme(&mut self, ctx: &egui::Context, id: &str) {
+        theme::choose(ctx, id);
+        self.settings.theme = id.into();
+        self.draft.theme = id.into();
+        if let Err(e) = self.settings.save(&self.settings_path) {
+            self.error(format!("{e:#}"));
+        }
+    }
+
     fn settings_contents(&mut self, ui: &mut Ui) {
         self.account_settings(ui);
+        section(ui, "Theme");
+        if let Some(p) = panel(ui, |ui| theme::picker(ui, &self.settings.theme)) {
+            self.set_theme(ui.ctx(), p.id);
+        }
+        ui.add_space(18.0);
         settings_group(ui, "Downloads", |ui| {
             let d = &mut self.draft;
             ui.label("Download folder");
@@ -1458,7 +1479,7 @@ impl eframe::App for App {
         self.handle_events(&ui.ctx().clone());
         self.refresh_shelf(ui.ctx());
         self.send_watched(ui.ctx());
-        let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin::symmetric(28, 0));
+        let nav = egui::Frame::new().fill(colors(ui).nav).inner_margin(egui::Margin { left: 28, ..Default::default() });
         egui::Panel::top("tabs").frame(nav).exact_size(60.0).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         self.message_bar(ui);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(colors(ui).background)).show(ui, |ui| {
@@ -1479,6 +1500,7 @@ impl eframe::App for App {
         self.pick_dialog(ui.ctx());
         self.fix_dialog(ui.ctx());
         self.clear_dialog(ui.ctx());
+        window::edges(ui); // last, to be on top of what reaches the edges
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
@@ -1669,6 +1691,45 @@ pub(crate) mod tests {
         assert_eq!(past, [path, second.path], "still in the history");
     }
 
+    #[test]
+    fn a_stream_survives_the_move_from_the_old_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (tmp.path().join("nyaa-downloader/data"), tmp.path().join("anicookie/data"));
+        std::fs::create_dir_all(&old).unwrap();
+        let settings = Settings { download_dir: tmp.path().join("files"), port_forwarding: false, port: 26886, ..Default::default() };
+        settings.save(&old.join("settings.json")).unwrap();
+        let ctx = egui::Context::default();
+        let listed = |app: &mut App| {
+            for _ in 0..100 {
+                app.handle_events(&ctx);
+                if !app.streams.is_empty() || !app.view.torrents.is_empty() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            panic!("the torrent is not there");
+        };
+        let mut app = App::new(&ctx, &old).unwrap();
+        let torrent = crate::engine::tests::make_named(&tmp.path().join("src"), ["Show 1.mkv", "Show 2.mkv"], None);
+        let info = read_torrent(&torrent).unwrap();
+        let path = app.begin_stream(&info.id, &info.name, torrent, &info.files[0]);
+        app.library.set_progress(&path, 400.0, 1000.0, false);
+        app.library_changed();
+        listed(&mut app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "half watched").unwrap();
+        drop(app);
+
+        crate::moving::take_over(&old, &new).unwrap();
+        let mut app = App::new(&ctx, &new).unwrap();
+        listed(&mut app);
+        assert_eq!((app.streams.len(), app.view.torrents.len()), (1, 0), "still a stream, not a download");
+        let path = new.join(path.strip_prefix(&old).unwrap());
+        assert_eq!(app.library.get(&path).unwrap().resume_at(), Some(400.0));
+        assert!(path.is_file() && !old.exists());
+        assert_eq!(app.settings.port, 26886);
+    }
+
     /// Uses the real site, and saves pictures to `target/screenshots`.
     #[test]
     #[ignore = "needs the network and a graphics driver"]
@@ -1826,6 +1887,14 @@ pub(crate) mod tests {
         }
         assert!((15..42).contains(&moving), "the hover effect took {moving} frames");
         save(&mut h, "5-watch.png");
+        for p in &crate::palettes::PALETTES[1..] {
+            h.state_mut().set_theme(&ctx, p.id);
+            h.run_steps(3);
+            save(&mut h, &format!("theme-{}.png", p.id));
+        }
+        h.state_mut().set_theme(&ctx, "auto");
+        ctx.set_theme(egui::Theme::Dark);
+        h.run_steps(3);
 
         // The history, with one that is still here and one that was streamed.
         let (now, day) = (history::now(), 24 * 60 * 60);
@@ -1899,5 +1968,21 @@ pub(crate) mod tests {
         h.get_by_label("Settings").click();
         h.run_steps(3);
         save(&mut h, "4-settings.png");
+
+        // Chosen by hand: applies at once, and is still there next time.
+        h.set_size(egui::vec2(1280.0, 1000.0));
+        h.run_steps(3);
+        h.get_by_label("Tachibana Hinano").click();
+        h.run_steps(45);
+        save(&mut h, "25-themes.png");
+        assert_eq!(Settings::load(&tmp.path().join("settings.json")).0.theme, "hinano");
+        assert!(h.state().draft == h.state().settings);
+        h.get_by_label("Tachibana Hinano Light").click();
+        h.run_steps(45);
+        assert!(!ctx.global_style().visuals.dark_mode);
+        save(&mut h, "26-themes-light.png");
+        h.get_by_label("AniList").click();
+        h.run_steps(3);
+        assert_eq!(h.state().settings.theme, "auto");
     }
 }

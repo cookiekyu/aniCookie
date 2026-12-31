@@ -6,7 +6,9 @@ mod app;
 mod engine;
 mod history;
 mod library;
+mod moving;
 mod nyaa;
+mod palettes;
 mod player;
 mod settings;
 mod stream;
@@ -20,15 +22,20 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use eframe::egui;
 
-const NAME: &str = "Nyaa Downloader";
+const NAME: &str = "AniCookie";
 
-/// Settings and download progress live here. `NYAA_DOWNLOADER_DIR` overrides it.
+/// Settings and download progress live here. `ANICOOKIE_DIR` overrides it.
 fn data_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("NYAA_DOWNLOADER_DIR") {
+    if let Some(dir) = std::env::var_os("ANICOOKIE_DIR") {
         return Ok(dir.into());
     }
-    let dirs = directories::ProjectDirs::from("", "", "nyaa-downloader").context("No user folder found")?;
-    Ok(dirs.data_local_dir().to_path_buf())
+    let folder = |name| {
+        let dirs = directories::ProjectDirs::from("", "", name).context("No user folder found")?;
+        Ok::<_, anyhow::Error>(dirs.data_local_dir().to_path_buf())
+    };
+    let dir = folder("anicookie")?;
+    moving::take_over(&folder("nyaa-downloader")?, &dir)?;
+    Ok(dir)
 }
 
 fn run() -> Result<()> {
@@ -44,6 +51,7 @@ fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
+            .with_decorations(false) // src/app/window.rs takes its place
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 520.0]),
         ..Default::default()
