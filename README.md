@@ -7,6 +7,13 @@ A Windows desktop app that searches nyaa.si and downloads with a built-in
 Only download what you have the right to. Other peers can see your IP address,
 as with any torrent client.
 
+![The Anime page, with what is airing now](docs/screenshots/anime.png)
+
+| | |
+| --- | --- |
+| ![The page of a show, with its episodes](docs/screenshots/show.png) | ![New episodes of the shows you follow](docs/screenshots/following.png) |
+| ![Search results from Nyaa](docs/screenshots/search.png) | ![The themes in Settings](docs/screenshots/themes.png) |
+
 ## Build
 
 Needs Rust, git and Visual Studio 2022 with "Desktop development with C++".
