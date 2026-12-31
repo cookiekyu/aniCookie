@@ -176,23 +176,23 @@ impl App {
         let mut visit = None;
         settings_group(ui, "AniList account", |ui| {
             if self.account.token().is_some() {
-                ui.label("Signed in as");
+                theme::name(ui, "Signed in as");
                 ui.horizontal(|ui| {
                     ui.label(theme::bold(&self.account.name, 14.0));
                     sign_out = button(ui, "Sign out").clicked();
                 });
                 ui.end_row();
-                ui.label("Your list");
+                theme::name(ui, "Your list");
                 ui.label("Updated when you finish an episode, and set to Completed after the last one");
                 ui.end_row();
                 if let Some(last) = &self.sync.last {
-                    ui.label("Last change");
+                    theme::name(ui, "Last change");
                     ui.label(last);
                     ui.end_row();
                 }
                 return;
             }
-            ui.label("Sync your list");
+            theme::name(ui, "Sync your list");
             if self.account.is_linked() {
                 ui.label("AniList ended your sign-in. Finished episodes wait here until you sign in again.");
             } else {
@@ -200,7 +200,7 @@ impl App {
             }
             ui.end_row();
 
-            let label = ui.label("1. App ID");
+            let label = theme::name(ui, "1. App ID");
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     let field = theme::field(&mut self.account.app_id).desired_width(110.0).hint_text("Number");
@@ -216,7 +216,7 @@ impl App {
             });
             ui.end_row();
 
-            ui.label("2. Allow it");
+            theme::name(ui, "2. Allow it");
             ui.horizontal(|ui| {
                 let page = account::sign_in_page(&self.account.app_id);
                 if ui.add_enabled(page.is_some(), Button::new("Open AniList")).clicked() {
@@ -226,7 +226,7 @@ impl App {
             });
             ui.end_row();
 
-            let label = ui.label("3. Code");
+            let label = theme::name(ui, "3. Code");
             ui.horizontal(|ui| {
                 let field = theme::field(&mut self.sync.code).password(true).desired_width(280.0);
                 let field = ui.add(field).labelled_by(label.id);

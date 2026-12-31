@@ -9,13 +9,13 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// Room left for you on the drive that `path` is on, or will be on.
-pub fn free(path: &Path) -> Option<u64> {
+/// Room left for you on the drive that `path` is on, or will be on, and the size of that drive.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
     let folder = path.ancestors().find(|p| p.is_dir())?;
     let folder = wide(&folder.join("")); // ends in a backslash, which network folders need
-    let mut free = 0;
-    let ok = unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(free)
+    let (mut free, mut all) = (0, 0);
+    let ok = unsafe { GetDiskFreeSpaceExW(folder.as_ptr(), &mut free, &mut all, std::ptr::null_mut()) };
+    (ok != 0).then_some((free, all))
 }
 
 /// What a file really takes. A video that is still arriving has its full length from the start,
@@ -70,9 +70,9 @@ mod tests {
         assert_eq!(folder(dir.path()), 3 * one);
         assert_eq!((on_disk(&dir.path().join("missing")), folder(&dir.path().join("missing"))), (0, 0));
 
-        let here = free(dir.path()).unwrap();
-        assert!(here > 0 && free(&dir.path().join("not/there/yet")).is_some());
-        assert_eq!(free(Path::new("relative-and-missing")), None);
+        let (free, all) = space(dir.path()).unwrap();
+        assert!(free > 0 && all > free && space(&dir.path().join("not/there/yet")).is_some());
+        assert_eq!(space(Path::new("relative-and-missing")), None);
         assert_eq!((drive(Path::new("c:\\x")), drive(Path::new("\\\\?\\D:\\x"))), ("C:".into(), "D:".into()));
     }
 }

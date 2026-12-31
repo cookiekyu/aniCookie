@@ -1475,7 +1475,10 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            theme::readable(ui);
+            self.settings_contents(ui);
+        });
     }
 
     /// Applies at once and is saved by itself, unlike the settings with a Save button.
@@ -1498,7 +1501,7 @@ impl App {
         settings_group(ui, "Window", |ui| self.resolution_setting(ui));
         settings_group(ui, "Downloads", |ui| {
             let d = &mut self.draft;
-            ui.label("Download folder");
+            theme::name(ui, "Download folder");
             ui.horizontal(|ui| {
                 ui.label(d.download_dir.display().to_string());
                 if button(ui, "Change…").clicked() {
@@ -1514,7 +1517,7 @@ impl App {
             ui.end_row();
 
             for (name, value) in [("Download limit", &mut d.download_limit), ("Upload limit", &mut d.upload_limit)] {
-                let label = ui.label(name);
+                let label = theme::name(ui, name);
                 ui.horizontal(|ui| {
                     ui.add(theme::Soft(egui::DragValue::new(value).range(0..=2_000_000).speed(10).suffix(" KiB/s"))).labelled_by(label.id);
                     ui.weak("0 means no limit");
@@ -1522,11 +1525,11 @@ impl App {
                 ui.end_row();
             }
 
-            let label = ui.label("Downloads at once");
+            let label = theme::name(ui, "Downloads at once");
             ui.add(theme::Soft(egui::DragValue::new(&mut d.active_downloads).range(1..=50))).labelled_by(label.id);
             ui.end_row();
 
-            ui.label("Seeding");
+            theme::name(ui, "Seeding");
             ui.horizontal(|ui| {
                 let label = checkbox(ui, &mut d.stop_seeding, "Stop at ratio");
                 ui.add_enabled(d.stop_seeding, theme::Soft(egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2))).labelled_by(label.id);
@@ -1535,17 +1538,19 @@ impl App {
             ui.end_row();
 
         });
-        settings_group(ui, "Storage", |ui| self.storage_settings(ui));
+        section(ui, "Storage");
+        panel(ui, |ui| self.storage_settings(ui));
+        ui.add_space(18.0);
         settings_group(ui, "Watching", |ui| {
             let d = &mut self.draft;
-            ui.label("Video player");
+            theme::name(ui, "Video player");
             ui.horizontal(|ui| {
                 checkbox(ui, &mut d.default_player, "Always use the Windows default player");
                 ui.weak(if self.mpv.is_some() { "Otherwise mpv, which remembers your position" } else { "mpv was not found" });
             });
             ui.end_row();
 
-            ui.label("Discord");
+            theme::name(ui, "Discord");
             ui.horizontal(|ui| {
                 let available = self.discord.is_available();
                 ui.add_enabled_ui(available, |ui| checkbox(ui, &mut d.discord, "Show what I'm watching on my profile"));
@@ -1553,7 +1558,7 @@ impl App {
             });
             ui.end_row();
 
-            ui.label("Names and posters");
+            theme::name(ui, "Names and posters");
             ui.horizontal(|ui| {
                 checkbox(ui, &mut d.anilist, "Get them from AniList");
                 ui.weak("Sends the show names found in your file names to anilist.co");
@@ -1563,7 +1568,7 @@ impl App {
         });
         settings_group(ui, "Connection", |ui| {
             let d = &mut self.draft;
-            let label = ui.label("Incoming port");
+            let label = theme::name(ui, "Incoming port");
             ui.horizontal(|ui| {
                 ui.add(theme::Soft(egui::DragValue::new(&mut d.port).range(1024..=65535))).labelled_by(label.id);
                 checkbox(ui, &mut d.port_forwarding, "Ask the router to open it (UPnP)");

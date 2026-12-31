@@ -148,7 +148,7 @@ impl App {
     }
 
     pub(super) fn update_setting(&mut self, ui: &mut Ui) {
-        ui.label(format!("Version {}", update::VERSION));
+        theme::name(ui, &format!("Version {}", update::VERSION));
         ui.horizontal(|ui| {
             checkbox(ui, &mut self.draft.updates, "Look for new versions by itself");
             let text = if self.updates.checking { "Checking…" } else { "Check now" };

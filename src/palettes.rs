@@ -321,6 +321,8 @@ mod tests {
                     ("text on background", c.text, c.background),
                     ("text on panel", c.text, c.panel),
                     ("text on button", c.text, c.raised),
+                    ("name of a setting", c.strong, c.panel),
+                    ("button of a setting", c.strong, crate::theme::clear_fill(c)),
                     ("strong on button", c.strong, c.raised),
                     ("weak on background", c.weak, c.background),
                     ("weak on panel", c.weak, c.panel),
@@ -338,6 +340,8 @@ mod tests {
                     let least = match what {
                         "bad on button" => 3.0,
                         "accent under the pointer" => 3.5,
+                        "name of a setting" => 7.0,
+                        "button of a setting" => 5.5,
                         _ => 4.5,
                     };
                     let found = contrast(text, on);

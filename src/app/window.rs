@@ -70,7 +70,7 @@ impl App {
     /// Applies at once and is saved by itself.
     pub(super) fn resolution_setting(&mut self, ui: &mut Ui) {
         let name = |[width, height]: [u32; 2]| format!("{width} × {height}");
-        let label = ui.label("Resolution");
+        let label = theme::name(ui, "Resolution");
         let scale = ui.pixels_per_point();
         let now = (ui.ctx().content_rect().size() * scale).round();
         let now = [now.x as u32, now.y as u32];

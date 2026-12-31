@@ -135,6 +135,7 @@ fn still_panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let c = colors(ui);
     Frame::new()
         .fill(c.panel)
+        .stroke(ui.visuals().window_stroke) // none, except in `readable`
         .corner_radius(4)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
@@ -164,7 +165,93 @@ pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
 }
 
 pub fn section(ui: &mut Ui, title: &str) -> Response {
-    ui.label(bold(title.to_uppercase(), 15.0).color(colors(ui).text))
+    ui.label(bold(title.to_uppercase(), 15.0).color(ui.visuals().text_color()))
+}
+
+/// The buttons and fields of a page that is `readable`.
+pub fn clear_fill(c: &Colors) -> Color32 {
+    c.raised.lerp_to_gamma(c.text, 0.05)
+}
+
+/// For pages that are mostly text: brighter words, and outlines around panels and buttons.
+pub fn readable(ui: &mut Ui) {
+    let c = colors(ui);
+    let line = |strength| Stroke::new(1.0, c.raised.lerp_to_gamma(c.text, strength));
+    let v = ui.visuals_mut();
+    v.window_stroke = line(0.12);
+    v.weak_text_color = Some(c.text);
+    v.disabled_alpha = 0.7;
+    v.widgets.noninteractive.fg_stroke.color = c.strong;
+    let w = &mut v.widgets.inactive;
+    w.fg_stroke.color = c.strong;
+    w.weak_bg_fill = clear_fill(c);
+    w.bg_fill = c.raised.lerp_to_gamma(c.text, 0.4); // checkboxes
+    w.bg_stroke = line(0.35);
+}
+
+/// What a setting is called, in front of it.
+pub fn name(ui: &mut Ui, text: &str) -> Response {
+    ui.label(bold(text, 14.0))
+}
+
+/// One part of a `bar`.
+pub struct Part {
+    pub name: &'static str,
+    pub value: u64,
+    /// The value as text.
+    pub text: String,
+    pub color: Color32,
+}
+
+/// Three colours that stay apart for everyone, also with colour blindness, on the panels of every theme.
+pub fn series(ui: &Ui) -> [Color32; 3] {
+    let rgb = if ui.visuals().dark_mode { [[0x33, 0x8c, 0xed], [0xe7, 0x66, 0x24], [0x00, 0xa8, 0x88]] } else { [[0x25, 0x7d, 0xe0], [0xf4, 0x72, 0x30], [0x00, 0xb8, 0x94]] };
+    rgb.map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
+/// Shares `width` by value. What is there at all stays wide enough to be seen.
+fn widths(values: &[u64], width: f32) -> Vec<f32> {
+    const LEAST: f32 = 5.0;
+    let all = values.iter().sum::<u64>().max(1) as f32;
+    let shares: Vec<f32> = values.iter().map(|v| if *v == 0 { 0.0 } else { (*v as f32 / all * width).max(LEAST) }).collect();
+    // The widest gives up what the small ones got extra.
+    let extra = shares.iter().sum::<f32>() - width;
+    let widest = (0..shares.len()).max_by(|a, b| shares[*a].total_cmp(&shares[*b]));
+    shares.iter().enumerate().map(|(i, w)| if Some(i) == widest && *w > 0.0 { w - extra } else { *w }).collect()
+}
+
+/// One bar divided into parts, with what each part is below it.
+pub fn bar(ui: &mut Ui, id: &str, parts: &[Part]) {
+    const GAP: f32 = 2.0;
+    const HEIGHT: f32 = 14.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let shown: Vec<&Part> = parts.iter().filter(|p| p.value > 0).collect();
+    if shown.is_empty() {
+        ui.painter().rect_filled(rect, 4, clear_fill(colors(ui)));
+    }
+    let values: Vec<u64> = shown.iter().map(|p| p.value).collect();
+    let mut left = rect.left();
+    for (part, width) in shown.iter().zip(widths(&values, rect.width() - GAP * values.len().saturating_sub(1) as f32)) {
+        let block = Rect::from_min_size(pos2(left, rect.top()), vec2(width, HEIGHT));
+        left += width + GAP;
+        // Taller than what is drawn, so that it is easy to point at.
+        let response = ui.interact(block.expand2(vec2(GAP / 2.0, 6.0)), ui.scope_id().with((id, part.name)), Sense::hover());
+        let t = fade(ui.ctx(), response.id, response.hovered());
+        ui.painter().rect_filled(block.expand2(vec2(0.0, 2.0 * t)), 4, part.color);
+        let share = part.value as f64 / values.iter().sum::<u64>() as f64 * 100.0;
+        let share = if share < 1.0 { "less than 1%".into() } else { format!("{share:.0}%") };
+        response.on_hover_text(format!("{}: {}, {share}", part.name, part.text));
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for part in parts {
+            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 32.0), Sense::hover());
+            ui.painter().rect_filled(Rect::from_center_size(dot.center(), vec2(10.0, 10.0)), 3, part.color);
+            ui.weak(part.name);
+            ui.label(bold(&part.text, 13.0));
+            ui.add_space(18.0);
+        }
+    });
 }
 
 pub fn primary(text: impl Into<String>) -> Button<'static> {
@@ -333,7 +420,8 @@ pub fn soft(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui, f32) -> Respons
         now.bg_fill = from.bg_fill.lerp_to_gamma(to.bg_fill, t);
         now.weak_bg_fill = from.weak_bg_fill.lerp_to_gamma(to.weak_bg_fill, t);
         now.fg_stroke.color = from.fg_stroke.color.lerp_to_gamma(to.fg_stroke.color, t);
-        now.bg_stroke = if t > 0.0 { Stroke::new(1.0, to.bg_stroke.color.gamma_multiply(t)) } else { Stroke::NONE };
+        let line = from.bg_stroke.color.lerp_to_gamma(to.bg_stroke.color, t);
+        now.bg_stroke = if t > 0.0 || from.bg_stroke.width > 0.0 { Stroke::new(1.0, line) } else { Stroke::NONE };
         (w.inactive, w.hovered) = (now, now);
         let response = moved(ui, |ui| {
             let response = add(ui, t);
@@ -757,6 +845,15 @@ fn wrapped(painter: &egui::Painter, text: &str, size: f32, color: Color32, rect:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_parts_of_a_bar_stay_visible() {
+        let w = widths(&[1, 0, 600_000, 300_000], 900.0);
+        assert_eq!((w[0], w[1]), (5.0, 0.0));
+        assert!((w.iter().sum::<f32>() - 900.0).abs() < 0.1 && w[2] > w[3] && w[3] > 290.0, "{w:?}");
+        assert_eq!(widths(&[7], 300.0), [300.0]);
+        assert!(widths(&[], 300.0).is_empty());
+    }
 
     #[test]
     fn what_is_scrolled_into_view_rises() {

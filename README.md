@@ -134,8 +134,9 @@ this list existed is under Earlier, as far as the files are still in the library
 
 ### Storage
 
-**Storage** under **Settings** shows what unfinished streams and downloaded videos take, and how
-much is free on the drive.
+**Storage** under **Settings** shows how full the drive is and how much of that is videos from
+this app, divided into unfinished streams, watched downloads and downloads to watch. Downloads
+that are not complete count as everything else. Point at a bar to see each share.
 
 - **Clear unfinished streams** deletes every stream that is not playing. You lose your place in them.
 - **Delete watched downloads** permanently deletes the videos you have watched, which also stops

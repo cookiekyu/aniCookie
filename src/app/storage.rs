@@ -15,8 +15,50 @@ pub(super) struct Usage {
     /// Downloaded videos that are complete and still there.
     downloads: Vec<(PathBuf, u64)>,
     watched: Vec<(PathBuf, u64)>,
-    /// Of each drive in use.
-    free: Vec<(String, u64)>,
+    drives: Vec<Drive>,
+}
+
+/// A drive that videos are on, or will be on.
+struct Drive {
+    name: String,
+    free: u64,
+    all: u64,
+    /// What the videos of this app take.
+    ours: u64,
+}
+
+impl Usage {
+    /// A bar for each drive, and one for what the videos of this app consist of.
+    fn show(&self, ui: &mut Ui) {
+        let c = colors(ui);
+        let part = |name, value: u64, color| theme::Part { name, value, text: size(value as i64), color };
+        for d in &self.drives {
+            let used = d.all.saturating_sub(d.free);
+            ui.horizontal(|ui| {
+                theme::name(ui, &format!("Drive {}", d.name));
+                ui.weak(format!("{} free of {}", size(d.free as i64), size(d.all as i64)));
+            });
+            let grey = c.panel.lerp_to_gamma(c.text, 0.6);
+            theme::bar(ui, &d.name, &[
+                part("AniCookie videos", d.ours, c.accent),
+                part("Everything else", used.saturating_sub(d.ours), grey),
+                part("Free", d.free, c.panel.lerp_to_gamma(c.text, 0.2)),
+            ]);
+            ui.add_space(8.0);
+        }
+        let (streams, all, watched) = (total(&self.streams), total(&self.downloads), total(&self.watched));
+        ui.horizontal(|ui| {
+            theme::name(ui, "AniCookie videos");
+            ui.weak(if streams + all == 0 { "Nothing here yet".into() } else { format!("{} in total", size((streams + all) as i64)) });
+        });
+        let [first, second, third] = theme::series(ui);
+        theme::bar(ui, "videos", &[
+            part("Unfinished streams", streams, first),
+            part("Watched downloads", watched, second),
+            part("Downloads to watch", all.saturating_sub(watched), third),
+        ]);
+        ui.add_space(12.0);
+    }
 }
 
 fn total<T>(of: &[(T, u64)]) -> u64 {
@@ -72,7 +114,7 @@ impl App {
         if self.storage.pretend.is_some() {
             return self.storage.pretend;
         }
-        storage::free(path)
+        storage::space(path).map(|(free, _)| free)
     }
 
     /// Does it, or asks first if `need` more bytes do not fit next to what is already on its way.
@@ -197,11 +239,12 @@ impl App {
         let videos: Vec<_> = self.library.downloads().map(|v| (v.path.clone(), v.watched)).collect();
         let folders = [self.settings.download_dir.clone(), self.streams_dir.clone()];
         self.spawn(ctx, move || {
+            let of_streams: Vec<_> = streams.iter().map(|(_, path)| (path.clone(), storage::folder(path))).collect();
             let mut usage = Usage {
-                streams: streams.into_iter().map(|(id, path)| (id, storage::folder(&path))).collect(),
+                streams: streams.into_iter().zip(&of_streams).map(|((id, _), (_, bytes))| (id, *bytes)).collect(),
                 downloads: Vec::new(),
                 watched: Vec::new(),
-                free: Vec::new(),
+                drives: Vec::new(),
             };
             for (path, watched) in videos.into_iter().filter(|(p, _)| p.is_file()) {
                 let bytes = storage::on_disk(&path);
@@ -210,12 +253,14 @@ impl App {
                 }
                 usage.downloads.push((path, bytes));
             }
-            for folder in folders {
-                let drive = storage::drive(&folder);
-                if usage.free.iter().all(|(d, _)| *d != drive)
-                    && let Some(free) = storage::free(&folder)
+            let videos = || of_streams.iter().chain(&usage.downloads);
+            for folder in folders.iter().chain(videos().map(|(path, _)| path)) {
+                let name = storage::drive(folder);
+                if usage.drives.iter().all(|d| d.name != name)
+                    && let Some((free, all)) = storage::space(folder)
                 {
-                    usage.free.push((drive, free));
+                    let ours = videos().filter(|(path, _)| storage::drive(path) == name).map(|(_, bytes)| bytes).sum();
+                    usage.drives.push(Drive { name, free, all, ours });
                 }
             }
             Some(Event::Measured(usage))
@@ -230,9 +275,16 @@ impl App {
 
     pub(super) fn storage_settings(&mut self, ui: &mut Ui) {
         self.measure(ui.ctx());
+        if let Some(usage) = &self.storage.usage {
+            usage.show(ui);
+        }
+        egui::Grid::new("Storage").num_columns(2).min_col_width(140.0).spacing([24.0, 12.0]).show(ui, |ui| self.storage_rows(ui));
+    }
+
+    fn storage_rows(&mut self, ui: &mut Ui) {
         let mut clean = None;
         let usage = self.storage.usage.as_ref();
-        ui.label("Unfinished streams");
+        theme::name(ui, "Unfinished streams");
         ui.horizontal(|ui| {
             let Some(u) = usage else {
                 ui.weak("Measuring…");
@@ -246,7 +298,7 @@ impl App {
         });
         ui.end_row();
 
-        ui.label("Downloaded videos");
+        theme::name(ui, "Downloaded videos");
         ui.horizontal(|ui| {
             let Some(u) = usage else {
                 ui.weak("Measuring…");
@@ -260,12 +312,7 @@ impl App {
         });
         ui.end_row();
 
-        ui.label("Free space");
-        let free = |u: &Usage| u.free.iter().map(|(drive, n)| format!("{} on {drive}", size(*n as i64))).collect::<Vec<_>>().join(", ");
-        ui.label(usage.map(free).unwrap_or_default());
-        ui.end_row();
-
-        ui.label("Old streams");
+        theme::name(ui, "Old streams");
         ui.horizontal(|ui| {
             let d = &mut self.draft;
             let label = checkbox(ui, &mut d.expire_streams, "Delete streams I have not played for");
@@ -551,9 +598,15 @@ mod tests {
         let videos: Vec<_> = (1..=12).map(|i| (PathBuf::from(format!("[Group] A show with a name - {i:02} [1080p].mkv")), gib * 7 / 5)).collect();
         h.state_mut().tab = Tab::Settings;
         wait(&mut h, "measured", |a| a.storage.usage.is_some());
-        let usage = Usage { streams: vec![("a".into(), 3 * gib), ("b".into(), gib)], downloads: videos.clone(), watched: videos[..9].into(), free: vec![("C:".into(), 327 * gib)] };
+        let usage = Usage { streams: vec![("a".into(), 3 * gib), ("b".into(), gib)], downloads: videos.clone(), watched: videos[..9].into(), drives: vec![Drive { name: "C:".into(), free: 327 * gib, all: 930 * gib, ours: 21 * gib }] };
         h.state_mut().measured(usage);
-        h.run_steps(60);
+        h.state_mut().storage.reading = true; // keeps these numbers
+        for theme in ["hinano", "hinano-light", "nord", "auto"] {
+            let ctx = h.ctx.clone();
+            h.state_mut().set_theme(&ctx, theme);
+            h.run_steps(60);
+            h.render().unwrap().save(out.join(format!("43-storage-{theme}.png"))).unwrap();
+        }
         h.render().unwrap().save(out.join("40-storage.png")).unwrap();
         press(&mut h, "Delete watched downloads…");
         h.run_steps(30);
