@@ -35,8 +35,45 @@ impl Shelf {
         self.videos.iter().filter(|(v, _)| !v.watched).count()
     }
 
+    /// The episode you are at, and how many the show has if known: the next one to watch, or the
+    /// last one here when all are watched. `None` for films and files without a number.
+    fn at(&self) -> Option<(&Video, u32, Option<u32>)> {
+        let show = self.show.as_ref().filter(|s| !s.is_film())?;
+        let (v, n) = match self.left() {
+            0 => self.videos.iter().filter(|(_, n)| n.is_some()).max_by_key(|(_, n)| *n)?,
+            _ => self.videos.get(self.next())?,
+        };
+        // Some releases keep counting from earlier seasons, which does not fit this season's total.
+        let n = (*n)?;
+        Some((v, n, show.episodes.filter(|all| (1..=*all).contains(&n))))
+    }
+
+    /// Through the whole show if its length is known, otherwise through the videos here.
     fn progress(&self) -> f32 {
-        self.videos.iter().map(|(v, _)| played(v)).sum::<f32>() / self.videos.len().max(1) as f32
+        match self.at() {
+            Some((v, n, Some(all))) => ((n - 1) as f32 + played(v)) / all as f32,
+            // A full bar would look like the end of the show.
+            Some((_, _, None)) if self.left() == 0 => 0.0,
+            _ => self.videos.iter().map(|(v, _)| played(v)).sum::<f32>() / self.videos.len().max(1) as f32,
+        }
+    }
+
+    /// For example `Episode 3 of 12, at 10:24`.
+    fn progress_text(&self) -> Option<String> {
+        let (v, n, all) = self.at()?;
+        if v.watched && all == Some(n) {
+            return Some("Finished".into());
+        }
+        let mut text = format!("Episode {n}");
+        if let Some(all) = all {
+            text += &format!(" of {all}");
+        }
+        if v.watched {
+            text += " watched";
+        } else if let Some(at) = v.resume_at() {
+            text += &format!(", at {}", clock(at));
+        }
+        Some(text)
     }
 
     /// The episode after the last one here, if there can be one yet.
@@ -231,8 +268,11 @@ impl App {
                 let playing = self.busy(shelf);
                 let done = shelf.left() == 0;
                 let next = shelf.videos.get(shelf.next()).filter(|_| !done);
-                let mut note = next.map_or_else(|| "Watched".into(), |(v, n)| video_name(shelf, v, *n));
-                if let Some(loaded) = next.map(|(v, _)| self.loaded(v)).filter(|l| *l > 0.0 && *l < 1.0) {
+                let name = || next.map_or_else(|| "Watched".into(), |(v, n)| video_name(shelf, v, *n));
+                let mut note = shelf.progress_text().unwrap_or_else(name);
+                // Once started, how far you got matters more.
+                let fresh = next.filter(|(v, _)| v.resume_at().is_none());
+                if let Some(loaded) = fresh.map(|(v, _)| self.loaded(v)).filter(|l| *l > 0.0 && *l < 1.0) {
                     note += &format!(", {} loaded", percent(loaded));
                 }
                 let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), playing || done, width);
@@ -282,11 +322,12 @@ impl App {
         self.cards(ui, shown.len(), |ui, i, width| {
             let shelf = shown[i];
             let (left, all) = (shelf.left(), shelf.videos.len());
-            let note = match (left, all) {
+            let files = || match (left, all) {
                 (0, _) => "Watched".to_owned(),
                 (_, 1) => shelf.videos.first().map(|(v, n)| video_name(shelf, v, *n)).unwrap_or_default(),
                 _ => format!("{left} of {all} left to watch"),
             };
+            let note = shelf.progress_text().unwrap_or_else(files);
             let badge = (all > 1 && left > 0).then(|| left.to_string());
             let clicks = self.card(ui, shelf, &note, badge, false, width);
             if clicks.play {
@@ -683,6 +724,21 @@ mod tests {
         let shelf = |last: u32| Shelf { videos: vec![(Video::default(), Some(last))], ..h.state().stream_shelves().remove(0).0 };
         assert_eq!((shelf(2).after().map(|(_, n)| n), shelf(3).after().map(|(_, n)| n)), (Some(3), None));
 
+        // The card counts through the whole show, not just what was streamed.
+        let card = |n: u32, watched: bool, position: f64, episodes: Option<u32>| {
+            let mut s = shelf(n);
+            s.latest = None;
+            s.show.as_mut().unwrap().episodes = episodes;
+            s.videos[0].0 = Video { watched, position, duration: 1200.0, ..Default::default() };
+            (s.progress_text().unwrap(), (s.progress() * 100.0).round())
+        };
+        assert_eq!(card(2, true, 0.0, Some(4)), ("Episode 2 of 4 watched".into(), 50.0));
+        assert_eq!(card(3, false, 600.0, Some(4)), ("Episode 3 of 4, at 10:00".into(), 63.0));
+        assert_eq!(card(3, false, 0.0, Some(4)), ("Episode 3 of 4".into(), 50.0));
+        assert_eq!(card(4, true, 0.0, Some(4)), ("Finished".into(), 100.0));
+        assert_eq!(card(2, true, 0.0, None), ("Episode 2 watched".into(), 0.0));
+        assert_eq!(card(28, true, 0.0, Some(4)), ("Episode 28 watched".into(), 0.0));
+
         h.get_by_label("Delete").click();
         wait(&mut h, "deleted", |a| a.streams.is_empty());
         assert!(h.state().library.streams().next().is_none() && h.state().open.is_none());
@@ -721,5 +777,11 @@ mod tests {
         h.get_by_label("← Library").click();
         h.run_steps(45);
         h.render().unwrap().save(out.join("50-finished-list.png")).unwrap();
+
+        let path = h.state().library.streams().next().unwrap().path.clone();
+        h.state_mut().library.set_watched(&path, false);
+        h.state_mut().library.set_progress(&path, 624.0, 1440.0, false);
+        h.run_steps(30);
+        h.render().unwrap().save(out.join("50-partway-list.png")).unwrap();
     }
 }
