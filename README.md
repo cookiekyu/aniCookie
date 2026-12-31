@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" width="96" alt="">
+
 # AniCookie
 
 A Windows desktop app that searches nyaa.si and downloads with a built-in
@@ -199,6 +201,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 
 | Path | Purpose |
 | --- | --- |
+| `assets` | The icon. `icon-small.svg` is for 24 pixels and less in `icon.ico` |
 | `src/app.rs` | The window |
 | `src/nyaa.rs` | Search and torrent files from nyaa.si |
 | `src/engine.rs` | Runs libtorrent on its own thread |

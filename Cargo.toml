@@ -1,6 +1,6 @@
 [package]
 name = "anicookie"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 
 [dependencies]
@@ -21,6 +21,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 
 [build-dependencies]
 cxx-build = "1.0.206"
+winresource = "0.1.34"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu"] }

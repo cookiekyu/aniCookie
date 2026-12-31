@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024">
+  <title>AniCookie, for 24 pixels and less</title>
+  <rect width="100" height="100" rx="20" fill="#152232"/>
+  <path d="M18 82 L43 18 L68 82" fill="none" stroke="#fff" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="66" cy="62" r="31" fill="#152232"/>
+  <circle cx="66" cy="62" r="25" fill="#e9ae62"/>
+  <circle cx="87" cy="42" r="12" fill="#152232"/>
+  <g fill="#57301a">
+    <circle cx="58" cy="54" r="6.5"/>
+    <circle cx="72" cy="69" r="6.5"/>
+  </g>
+</svg>

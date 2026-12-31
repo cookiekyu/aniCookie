@@ -54,6 +54,7 @@ fn run() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?)
             .with_decorations(false) // src/app/window.rs takes its place
             .with_inner_size(settings::Settings::load(&dir.join("settings.json")).0.resolution.map(|n| n as f32))
             .with_min_inner_size(app::window::MIN_SIZE),

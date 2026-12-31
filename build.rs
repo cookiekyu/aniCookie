@@ -4,6 +4,15 @@ fn main() {
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-changed=src/engine.rs");
 
+    // The icon that Windows shows for the file.
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    winresource::WindowsResource::new()
+        .set_icon("assets/icon.ico")
+        .set("ProductName", "AniCookie")
+        .set("FileDescription", "AniCookie")
+        .compile()
+        .expect("Could not add the icon");
+
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let native = root.join("vcpkg_installed/x64-windows-nyaa");
     let lib = native.join("lib");
