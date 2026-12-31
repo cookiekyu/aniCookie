@@ -354,7 +354,7 @@ impl Edit {
     /// Returns whether to ask Nyaa again.
     fn choices(&mut self, ui: &mut Ui) -> bool {
         let f = &mut self.follow;
-        ui.label("New episodes");
+        theme::name(ui, "New episodes");
         ui.horizontal(|ui| {
             for (name, download) in [("Tell me", false), ("Download them", true)] {
                 let button = if f.download == download { theme::primary(name) } else { Button::new(name) };
@@ -365,7 +365,7 @@ impl Edit {
         });
         ui.end_row();
 
-        let label = ui.label("Group");
+        let label = theme::name(ui, "Group");
         ui.vertical(|ui| {
             ui.add(theme::field(&mut f.group).hint_text("Any").desired_width(240.0)).labelled_by(label.id);
             if let Some(Ok(releases)) = &self.releases {
@@ -384,7 +384,7 @@ impl Edit {
         });
         ui.end_row();
 
-        let label = ui.label("Quality");
+        let label = theme::name(ui, "Quality");
         let mut at = QUALITIES.iter().position(|q| *q == f.quality).unwrap_or(0);
         theme::soft(ui, egui::Id::unique("quality menu"), |ui, _| {
             let menu = egui::ComboBox::from_id_salt("quality").width(130.0).selected_text(quality_text(f.quality));
@@ -399,7 +399,7 @@ impl Edit {
         f.quality = QUALITIES[at];
         ui.end_row();
 
-        let label = ui.label("Name on Nyaa");
+        let label = theme::name(ui, "Name on Nyaa");
         let mut look = false;
         ui.horizontal(|ui| {
             let field = ui.add(theme::field(&mut f.name).desired_width(320.0)).labelled_by(label.id);
@@ -407,7 +407,7 @@ impl Edit {
         });
         ui.end_row();
 
-        let label = ui.label("Season");
+        let label = theme::name(ui, "Season");
         ui.horizontal(|ui| {
             ui.add(theme::field(&mut self.season).hint_text("Any").desired_width(60.0).char_limit(2)).labelled_by(label.id);
             ui.weak("As release names count it");

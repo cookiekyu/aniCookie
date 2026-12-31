@@ -69,23 +69,26 @@ pub fn apply(ctx: &egui::Context, id: &str) {
     });
 }
 
+/// Bright words, hints a step below them, and outlines around panels, buttons and fields.
 fn visuals(theme: Theme, c: &Colors) -> Visuals {
+    let line = |strength| Stroke::new(1.0, c.raised.lerp_to_gamma(c.text, strength));
     let mut v = theme.default_visuals();
     v.panel_fill = c.background;
     v.window_fill = c.panel;
-    v.window_stroke = Stroke::NONE;
+    v.window_stroke = line(0.12);
     v.window_corner_radius = CornerRadius::same(6);
     v.extreme_bg_color = c.panel;
     v.faint_bg_color = c.background.lerp_to_gamma(c.panel, 0.5);
     v.hyperlink_color = c.link;
     v.error_fg_color = c.bad;
-    v.weak_text_color = Some(c.weak);
+    v.weak_text_color = Some(c.text);
+    v.disabled_alpha = 0.7;
     v.selection.bg_fill = c.accent;
     v.selection.stroke = Stroke::new(1.0, c.on_accent);
     let w = &mut v.widgets;
     for (state, fill, text) in [
-        (&mut w.noninteractive, c.panel, c.text),
-        (&mut w.inactive, c.raised, c.text),
+        (&mut w.noninteractive, c.panel, c.strong),
+        (&mut w.inactive, clear_fill(c), c.strong),
         (&mut w.hovered, c.raised.lerp_to_gamma(c.link, 0.18), c.strong),
         (&mut w.active, c.raised.lerp_to_gamma(c.link, 0.3), c.strong),
         (&mut w.open, c.raised, c.strong),
@@ -97,8 +100,10 @@ fn visuals(theme: Theme, c: &Colors) -> Visuals {
         state.corner_radius = CornerRadius::same(5);
         state.expansion = 0.0;
     }
-    w.inactive.bg_fill = c.raised.lerp_to_gamma(c.text, 0.3); // checkboxes
-    w.noninteractive.bg_stroke = Stroke::new(1.0, c.raised);
+    w.inactive.bg_fill = c.raised.lerp_to_gamma(c.text, 0.4); // checkboxes
+    w.inactive.bg_stroke = line(0.35);
+    w.open.bg_stroke = line(0.35);
+    w.noninteractive.bg_stroke = line(0.12);
     w.hovered.bg_stroke = Stroke::new(1.0, c.link);
     w.active.bg_stroke = Stroke::new(1.0, c.link);
     v
@@ -135,7 +140,7 @@ fn still_panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let c = colors(ui);
     Frame::new()
         .fill(c.panel)
-        .stroke(ui.visuals().window_stroke) // none, except in `readable`
+        .stroke(ui.visuals().window_stroke)
         .corner_radius(4)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
@@ -168,25 +173,9 @@ pub fn section(ui: &mut Ui, title: &str) -> Response {
     ui.label(bold(title.to_uppercase(), 15.0).color(ui.visuals().text_color()))
 }
 
-/// The buttons and fields of a page that is `readable`.
+/// The buttons.
 pub fn clear_fill(c: &Colors) -> Color32 {
     c.raised.lerp_to_gamma(c.text, 0.05)
-}
-
-/// For pages that are mostly text: brighter words, and outlines around panels and buttons.
-pub fn readable(ui: &mut Ui) {
-    let c = colors(ui);
-    let line = |strength| Stroke::new(1.0, c.raised.lerp_to_gamma(c.text, strength));
-    let v = ui.visuals_mut();
-    v.window_stroke = line(0.12);
-    v.weak_text_color = Some(c.text);
-    v.disabled_alpha = 0.7;
-    v.widgets.noninteractive.fg_stroke.color = c.strong;
-    let w = &mut v.widgets.inactive;
-    w.fg_stroke.color = c.strong;
-    w.weak_bg_fill = clear_fill(c);
-    w.bg_fill = c.raised.lerp_to_gamma(c.text, 0.4); // checkboxes
-    w.bg_stroke = line(0.35);
 }
 
 /// What a setting is called, in front of it.
@@ -552,7 +541,7 @@ fn still_row<R>(ui: &mut Ui, id: egui::Id, margin: Margin, add: impl FnOnce(&mut
     let c = colors(ui);
     hover(ui, id, |ui, Motion { lit, bounce }| {
         let fill = c.panel.lerp_to_gamma(c.raised, 0.55 * lit);
-        let shown = Frame::new().fill(fill).corner_radius(4).inner_margin(margin).show(ui, |ui| {
+        let shown = Frame::new().fill(fill).stroke(ui.visuals().window_stroke).corner_radius(4).inner_margin(margin).show(ui, |ui| {
             moved(ui, |ui| (add(ui), TSTransform::from_translation(vec2(5.0 * bounce, 0.0))))
         });
         let rect = shown.response.rect;
@@ -700,13 +689,14 @@ impl Card<'_> {
         let by = if bounce == 0.0 { TSTransform::IDENTITY } else { by };
         let painter = ui.painter_at(rect.expand(14.0));
 
-        moved(ui, |_| {
+        moved(ui, |ui| {
         if let Some(texture) = self.cover {
             cover_zoom(&painter, texture, cover, 4, 1.0 + 0.06 * t);
             painter.rect_filled(cover, 4, Color32::from_black_alpha((70.0 * t) as u8));
         } else {
             painter.rect_filled(cover, 4, self.color.map_or(c.panel, |x| c.panel.lerp_to_gamma(x, 0.35)));
-            wrapped(&painter, self.title, 16.0, c.text, cover.shrink(14.0), 6);
+            painter.rect_stroke(cover, 4, ui.visuals().window_stroke, StrokeKind::Inside);
+            wrapped(&painter, self.title, 16.0, c.strong, cover.shrink(14.0), 6);
         }
         if self.progress > 0.0 {
             let bar = Rect::from_min_max(pos2(cover.left(), cover.bottom() - 5.0), cover.max);
@@ -726,12 +716,12 @@ impl Card<'_> {
         ((), by)
         });
 
-        let title = c.text.lerp_to_gamma(c.link, t);
+        let title = c.strong.lerp_to_gamma(c.link, t);
         let below = Rect::from_min_max(pos2(rect.left(), cover.bottom() + 8.0), rect.max);
         let used = wrapped(&painter, self.title, 14.0, title, below, 2);
         let font = FontId::proportional(12.0);
-        let note = painter.layout(self.note.to_owned(), font, c.weak, width);
-        painter.with_clip_rect(below).galley(below.min + vec2(0.0, used + 2.0), note, c.weak);
+        let note = painter.layout(self.note.to_owned(), font, c.text, width);
+        painter.with_clip_rect(below).galley(below.min + vec2(0.0, used + 2.0), note, c.text);
 
         if !self.hint.is_empty() && t > 0.0 {
             moved(ui, |_| {

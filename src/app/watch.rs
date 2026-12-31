@@ -522,7 +522,7 @@ fn episode_row(ui: &mut Ui, shelf: &Shelf, index: usize, button: String, enabled
                 ui.add(ProgressBar::new(played(v)).desired_width(90.0).desired_height(6.0));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let name = theme::bold(video_name(shelf, v, *number), 14.0);
-                    let name = if v.watched { name.color(c.weak) } else { name.color(c.strong) };
+                    let name = if v.watched { name.color(c.text) } else { name.color(c.strong) };
                     ui.add(egui::Label::new(name).truncate()).on_hover_text(v.name());
                 });
             });

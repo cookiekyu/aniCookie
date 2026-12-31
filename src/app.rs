@@ -1190,7 +1190,7 @@ impl App {
                 ] {
                     header.col(|ui| {
                         let arrow = if sort.0 != by { "" } else if sort.1 { " ▼" } else { " ▲" };
-                        if ui.add(Button::new(RichText::new(format!("{name}{arrow}")).strong()).frame(false)).clicked() {
+                        if ui.add(Button::new(theme::bold(format!("{name}{arrow}"), 13.0)).frame(false)).clicked() {
                             // Numbers start with the largest, titles with A.
                             sort = (by, if sort.0 == by { !sort.1 } else { by != SortBy::Title });
                         }
@@ -1308,7 +1308,7 @@ impl App {
             .column(Column::exact(165.0))
             .header(ROW, |mut header| {
                 for name in ["Name", "Progress", "Status", "Size", "Down", "Up", "Ratio", ""] {
-                    header.col(|ui| _ = ui.strong(name));
+                    header.col(|ui| _ = ui.label(theme::bold(name, 13.0)));
                 }
             })
             .body(|body| {
@@ -1475,10 +1475,7 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            theme::readable(ui);
-            self.settings_contents(ui);
-        });
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
     }
 
     /// Applies at once and is saved by itself, unlike the settings with a Save button.
