@@ -44,7 +44,7 @@ impl App {
 
     pub(super) fn past_act(&mut self, ctx: &egui::Context, act: Act) {
         match act {
-            Act::Play(path) => self.play(ctx, &[path]),
+            Act::Play(path) => self.play(ctx, &[path], 0),
             Act::Find(show) => self.find_on_nyaa(ctx, &show),
             Act::Remove(index) => {
                 if let Err(e) = self.history.remove(index) {

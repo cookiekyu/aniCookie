@@ -24,6 +24,8 @@ pub(super) struct Cinema {
     /// Where the seek bar is being dragged to.
     seeking: Option<f64>,
     fullscreen: bool,
+    /// How far the subtitles were moved up to make room for the controls, in percent.
+    raised: f64,
 }
 
 /// What playing inside the app needs to give to mpv.
@@ -34,6 +36,11 @@ pub(super) struct Seat {
 
 fn view() -> egui::Id {
     egui::Id::unique("video")
+}
+
+/// Whether the lower bar needs shorter names.
+fn narrow(ui: &Ui) -> bool {
+    ui.ctx().content_rect().width() < 1250.0
 }
 
 /// The app's window, if it can show a video under what the app draws.
@@ -61,8 +68,30 @@ impl Cinema {
         self.control.send(serde_json::json!(["cycle", "pause"]));
     }
 
-    fn volume(&self, by: f64) {
-        self.control.send(serde_json::json!(["add", "volume", by]));
+    /// The mouse wheel changes the volume, except over an open menu.
+    fn wheel(&mut self, ui: &Ui) {
+        let notches: f32 = ui.input(|i| {
+            let turns = i.events.iter().filter_map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => Some(delta.y / 50.0),
+                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                _ => None,
+            });
+            turns.sum()
+        });
+        if notches != 0.0 && !egui::Popup::is_any_open(ui.ctx()) {
+            self.control.louder(f64::from(notches) * 5.0);
+            self.moved = Some(Instant::now());
+        }
+    }
+
+    /// Keeps the subtitles above the controls, which take up `part` of the height.
+    fn raise_subtitles(&mut self, part: f32) {
+        let to = f64::from(part * 100.0).round();
+        if to != self.raised {
+            // By a difference, to keep a position from your mpv settings.
+            self.control.send(serde_json::json!(["add", "sub-pos", self.raised - to]));
+            self.raised = to;
+        }
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -83,9 +112,9 @@ impl Cinema {
         } else if pressed(Key::ArrowRight) {
             self.seek_by(5.0);
         } else if pressed(Key::ArrowUp) {
-            self.volume(5.0);
+            self.control.louder(5.0);
         } else if pressed(Key::ArrowDown) {
-            self.volume(-5.0);
+            self.control.louder(-5.0);
         } else if pressed(Key::J) {
             self.control.send(serde_json::json!(["cycle", "sid"]));
         } else if pressed(Key::A) {
@@ -124,8 +153,9 @@ impl Cinema {
 
     /// Returns whether to stop.
     fn show(&mut self, ui: &mut Ui) -> bool {
-        let live = self.control.live();
         self.keys(ui);
+        self.wheel(ui);
+        let live = self.control.live();
         let all = ui.max_rect();
         ui.painter().rect_filled(all, 0, Color32::BLACK);
         EmbeddedView::new(view()).show_in(ui, all);
@@ -149,8 +179,10 @@ impl Cinema {
         }
         if started && !self.awake() {
             ui.ctx().set_cursor_icon(CursorIcon::None);
+            self.raise_subtitles(0.0);
             return false;
         }
+        self.raise_subtitles(bottom.height() / all.height());
         ui.ctx().request_repaint_after(AWAKE);
 
         let fill = c.nav.gamma_multiply(0.9);
@@ -192,8 +224,10 @@ impl Cinema {
             if button(ui, "+10 s").clicked() {
                 self.seek_by(10.0);
             }
-            if live.more && button(ui, "Next").clicked() {
-                self.control.send(serde_json::json!(["playlist-next"]));
+            for (there, name, command) in [(live.before, "Previous", "playlist-prev"), (live.more, "Next", "playlist-next")] {
+                if (live.before || live.more) && ui.add_enabled_ui(there, |ui| button(ui, name)).inner.clicked() {
+                    self.control.send(serde_json::json!([command]));
+                }
             }
             ui.add_space(8.0);
             let time = format!("{} / {}", clock(self.position(&live)), clock(live.duration));
@@ -209,10 +243,15 @@ impl Cinema {
                 self.track_menu(ui, &live, Kind::Subtitles);
                 ui.add_space(8.0);
                 let mut volume = live.volume;
-                ui.spacing_mut().slider_width = 110.0;
+                let narrow = narrow(ui);
+                ui.spacing_mut().slider_width = if narrow { 50.0 } else { 110.0 };
                 let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false));
-                let label = ui.add(egui::Label::new(RichText::new("Volume").color(c.nav_active)).selectable(false));
-                if slider.labelled_by(label.id).changed() {
+                let slider = slider.on_hover_text(format!("Volume {volume:.0}%. Also with the mouse wheel"));
+                if !narrow {
+                    let text = RichText::new(format!("Volume {volume:.0}%")).color(c.nav_active);
+                    ui.add(egui::Label::new(text).selectable(false));
+                }
+                if slider.changed() {
                     self.control.send(serde_json::json!(["set_property", "volume", volume.round()]));
                 }
             });
@@ -228,7 +267,7 @@ impl Cinema {
         };
         let tracks: Vec<_> = live.tracks.iter().filter(|t| t.kind == kind).collect();
         let selected = tracks.iter().find(|t| t.selected);
-        let narrow = ui.ctx().content_rect().width() < 1150.0;
+        let narrow = narrow(ui);
         let text = match selected {
             Some(_) if narrow => name.to_owned(),
             Some(t) => t.language.as_ref().map_or(name.to_owned(), |l| format!("{name}: {l}")),
@@ -287,9 +326,9 @@ impl Cinema {
 }
 
 impl App {
-    /// Makes room for a video in the app's window. `None` if that is not possible, or one is already playing there.
+    /// Makes room for a video in the app's window. `None` if that is not possible or not wanted, or one is already playing there.
     pub(super) fn take_seat(&mut self, ctx: &egui::Context, stream: Option<PathBuf>) -> Option<Seat> {
-        if self.cinema.is_some() {
+        if self.cinema.is_some() || self.settings.own_window {
             return None;
         }
         let screen = Screen::new(self.stage?)?;
@@ -305,7 +344,7 @@ impl App {
             "--idle=no",
         ];
         let seat = Seat { control: control.clone(), options: options.map(str::to_owned).to_vec() };
-        self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false });
+        self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false, raised: 0.0 });
         Some(seat)
     }
 

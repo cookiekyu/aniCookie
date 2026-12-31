@@ -477,7 +477,7 @@ impl App {
         let seat = self.take_seat(ctx, Some(path.to_owned()));
         self.spawn(ctx, move || {
             let path = item.path.clone();
-            let result = play_in(seat, &mpv, &[item], |p| {
+            let result = play_in(seat, &mpv, &[item], 0, |p| {
                 let _ = tx.send(Event::Played(p));
                 wake.request_repaint();
             });
@@ -796,9 +796,9 @@ impl App {
         }
     }
 
-    /// Plays the first path; mpv then carries on with the rest.
-    fn play(&mut self, ctx: &egui::Context, paths: &[PathBuf]) {
-        let Some(first) = paths.first() else { return };
+    /// Plays the path at `start`; mpv then carries on with the ones after it.
+    fn play(&mut self, ctx: &egui::Context, paths: &[PathBuf], start: usize) {
+        let Some(first) = paths.get(start) else { return };
         if !first.is_file() {
             return self.error(format!("{} is no longer there", first.display()));
         }
@@ -816,7 +816,7 @@ impl App {
         let (tx, wake) = (self.tx.clone(), ctx.clone());
         let seat = self.take_seat(ctx, None);
         self.spawn(ctx, move || {
-            let result = play_in(seat, &mpv, &items, |p| {
+            let result = play_in(seat, &mpv, &items, start, |p| {
                 let _ = tx.send(Event::Played(p));
                 wake.request_repaint();
             });
@@ -1454,7 +1454,7 @@ impl App {
             }
         });
         if let Some(path) = play {
-            self.play(ui.ctx(), &[path]);
+            self.play(ui.ctx(), &[path], 0);
         }
     }
 
@@ -1556,6 +1556,11 @@ impl App {
             ui.horizontal(|ui| {
                 checkbox(ui, &mut d.default_player, "Always use the Windows default player");
                 ui.weak(if self.mpv.is_some() { "Otherwise mpv, which remembers your position" } else { "mpv was not found" });
+            });
+            ui.end_row();
+            ui.label("");
+            ui.add_enabled_ui(self.mpv.is_some() && !d.default_player, |ui| {
+                checkbox(ui, &mut d.own_window, "Play in a separate mpv window, not inside the app")
             });
             ui.end_row();
 
@@ -1668,9 +1673,10 @@ impl eframe::App for App {
 }
 
 /// Plays in the app if there is a `seat`, or else in mpv's own window.
-fn play_in(seat: Option<cinema::Seat>, mpv: &Path, items: &[Item], report: impl FnMut(Progress)) -> Result<()> {
-    let Some(seat) = seat else { return player::play(mpv, items, &[], report) };
-    let options: Vec<&str> = seat.options.iter().map(String::as_str).collect();
+fn play_in(seat: Option<cinema::Seat>, mpv: &Path, items: &[Item], start: usize, report: impl FnMut(Progress)) -> Result<()> {
+    let start = format!("--playlist-start={start}");
+    let Some(seat) = seat else { return player::play(mpv, items, &[&start], report) };
+    let options: Vec<&str> = seat.options.iter().map(String::as_str).chain([start.as_str()]).collect();
     player::play_controlled(mpv, items, &options, &seat.control, report)
 }
 

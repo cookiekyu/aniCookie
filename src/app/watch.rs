@@ -8,7 +8,8 @@ use eframe::egui::{Rect, pos2, vec2};
 enum Act {
     Open(String),
     Back,
-    Play(Vec<PathBuf>),
+    /// A show's videos, and which one to start with.
+    Play(Vec<PathBuf>, usize),
     Stream(Video),
     Mark(PathBuf, bool),
     Delete(String),
@@ -52,7 +53,7 @@ impl Shelf {
     }
 
     fn play_from(&self, index: usize) -> Act {
-        Act::Play(self.videos[index..].iter().map(|(v, _)| v.path.clone()).collect())
+        Act::Play(self.videos.iter().map(|(v, _)| v.path.clone()).collect(), index)
     }
 }
 
@@ -131,7 +132,7 @@ impl App {
             Some(Act::Back) => (self.open, self.show_history) = (None, false),
             Some(Act::History(show)) => self.show_history = show,
             Some(Act::Past(act)) => self.past_act(&ctx, act),
-            Some(Act::Play(paths)) => self.play(&ctx, &paths),
+            Some(Act::Play(paths, first)) => self.play(&ctx, &paths, first),
             Some(Act::Stream(video)) => self.stream_video(&ctx, video),
             Some(Act::Delete(id)) => {
                 self.open = None;

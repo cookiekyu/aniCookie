@@ -124,6 +124,24 @@ the app remembers your position, marks episodes as watched and goes on to the
 next one. Without it, videos open in the Windows default player and you mark
 them yourself.
 
+### The player
+
+Downloads and streams play inside the app, with mpv behind the controls. Move the mouse to
+see them; they hide after 2 seconds, or at once with **Hide**. **Subtitles** and **Audio**
+list what the video has. **Previous** and **Next** are there for downloads with several episodes.
+
+| | |
+| --- | --- |
+| Space, or a click | Pause or go on |
+| Left, Right | 5 seconds back or forward |
+| Mouse wheel, Up, Down | Volume |
+| J, A | Next subtitles, next audio |
+| F, or a double click | Fullscreen. Esc leaves it |
+| H | Hide or show the controls |
+
+To use a separate mpv window instead, tick that under **Settings**, Watching. The app also
+does this by itself on a PC without DirectX 12.
+
 ### History
 
 **History** on the Watch page lists what you finished and when, newest first. It
@@ -230,7 +248,8 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/engine.rs` | Runs libtorrent on its own thread |
 | `src/library.rs` | Downloaded videos, positions and watched marks |
 | `src/history.rs` | What you finished watching, and when |
-| `src/player.rs` | Runs mpv and follows its progress |
+| `src/player.rs` | Runs mpv, steers it and follows its progress |
+| `src/screen.rs` | The window inside the app's window that mpv plays in |
 | `src/stream.rs` | Local video server that feeds mpv during a download |
 | `src/titles.rs` | Reads show, season and episode from file names |
 | `src/wanted.rs` | Finds a season, an episode or a complete season |
@@ -239,6 +258,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/anime.rs` | The Anime page |
 | `src/app/window.rs` | Moving, resizing and closing the window, which has no title bar |
 | `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/app/cinema.rs` | The player's controls |
 | `src/app/profile.rs` | The Profile page |
 | `src/app/past.rs` | The history on the Watch page |
 | `src/app/presence.rs` | What the Discord status says |

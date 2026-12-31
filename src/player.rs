@@ -269,7 +269,8 @@ pub struct Live {
     pub duration: f64,
     pub paused: bool,
     pub volume: f64,
-    /// Whether another video follows.
+    /// Whether there is a video before this one, and one after it.
+    pub before: bool,
     pub more: bool,
     pub tracks: Vec<Track>,
     /// mpv is gone.
@@ -304,6 +305,14 @@ impl Control {
     pub fn jump(&self, to: f64) {
         self.live.lock().unwrap().position = to;
         self.send(json!(["seek", to, "absolute+exact"]));
+    }
+
+    /// Between 0 and 100, or what it was if that is louder.
+    pub fn louder(&self, by: f64) {
+        let mut live = self.live.lock().unwrap();
+        // Kept here too, so that quick steps add up.
+        live.volume = (live.volume + by).clamp(0.0, live.volume.max(100.0)).round();
+        self.send(json!(["set_property", "volume", live.volume]));
     }
 
     fn change(&self, change: impl FnOnce(&mut Live)) {
@@ -355,6 +364,7 @@ impl Control {
                 live.paused = paused == true;
                 live.volume = volume.as_f64().unwrap_or(live.volume);
                 live.tracks = tracks;
+                live.before = at.as_i64().is_some_and(|at| at > 0);
                 live.more = at.as_i64().zip(count.as_i64()).is_some_and(|(at, count)| at + 1 < count);
             });
         }
@@ -505,6 +515,11 @@ mod tests {
         assert_eq!(control.live().position, 30.0);
         control.send(json!(["set_property", "volume", 40]));
         wait("quieter", &|l| l.volume == 40.0 && (29.5..30.5).contains(&l.position) && l.path.as_ref() == Some(&clip));
+        control.louder(-15.0);
+        control.louder(-5.0);
+        wait("quieter still", &|l| l.volume == 20.0);
+        control.louder(500.0);
+        wait("loudest", &|l| l.volume == 100.0);
         control.send(json!(["quit"]));
         let last = playing.join().unwrap().pop().unwrap();
         assert!(control.live().closed);
