@@ -79,6 +79,7 @@ impl App {
                     ui.add_space(8.0);
                     if ui.add(theme::primary("Sign in under Settings")).clicked() {
                         self.tab = Tab::Settings;
+                        self.options.open(options::Category::Account);
                     }
                 });
             });

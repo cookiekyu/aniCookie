@@ -196,6 +196,8 @@ mod tests {
         let mut h = open();
         h.get_by_label("Settings").click();
         h.run_steps(3);
+        h.get_by_label("Appearance").click();
+        h.run_steps(3);
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Resolution").click();
         h.run_steps(10);
         h.get_by_label("1920 × 1080").click();
@@ -210,17 +212,9 @@ mod tests {
         h.run_steps(10);
         h.get_by_label("The app opens at this size");
 
-        // The end of the page is not stuck to the edge of the window.
+        // The buttons stay in view, and are not stuck to the edge of the window.
         h.set_size(vec2(1280.0, 720.0));
-        h.event(egui::Event::PointerMoved(pos2(640.0, 400.0)));
-        h.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            source: egui::MouseWheelSource::Wheel,
-            delta: vec2(0.0, -5000.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-        });
-        h.run_steps(90);
+        h.run_steps(3);
         let end = h.get_by_label("Undo changes").rect().bottom();
         assert!((680.0..=692.0).contains(&end), "ends at {end} of 720");
         drop(h);

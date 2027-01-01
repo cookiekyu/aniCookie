@@ -554,6 +554,20 @@ pub fn field(text: &mut String) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text).margin(Margin::symmetric(12, 7))
 }
 
+/// An entry of a list at the side of a page.
+pub fn side_link(ui: &mut Ui, text: &str, active: bool) -> Response {
+    let c = colors(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, text));
+    let lit = fade(ui.ctx(), response.id.with("lit"), response.hovered() || response.has_focus());
+    let open = fade(ui.ctx(), response.id.with("open"), active);
+    ui.painter().rect_filled(rect, 4, c.raised.gamma_multiply(open.max(0.5 * lit)));
+    edge(ui.painter(), rect, c.link, open, 1.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(14.0, bold_family()), Color32::PLACEHOLDER);
+    ui.painter().galley(rect.left_center() + vec2(14.0, -galley.size().y / 2.0), galley, c.text.lerp_to_gamma(c.strong, open.max(lit)));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn nav_link(ui: &mut Ui, text: &str, active: bool) -> Response {
     let c = colors(ui);
     let color = c.nav_text;

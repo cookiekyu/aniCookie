@@ -5,6 +5,7 @@ mod past;
 mod presence;
 #[cfg(test)]
 mod preview;
+mod options;
 mod profile;
 mod storage;
 mod sync;
@@ -277,6 +278,7 @@ pub struct App {
     settings_path: PathBuf,
     settings: Settings,
     draft: Settings,
+    options: options::Options,
 }
 
 struct Removal {
@@ -372,6 +374,7 @@ impl App {
             tidied: false,
             settings_path,
             draft: settings.clone(),
+            options: Default::default(),
             settings,
         })
     }
@@ -1052,6 +1055,9 @@ impl App {
             ] {
                 if theme::nav_link(ui, name, self.tab == tab).clicked() {
                     self.tab = tab;
+                    if tab == Tab::Settings && unsure > 0 {
+                        self.options.open(options::Category::Account); // where those are
+                    }
                     self.open = None;
                     self.show_history = false;
                     if self.message.as_ref().is_some_and(|m| !m.error) {
@@ -1509,144 +1515,6 @@ impl App {
             self.removing = None;
         }
     }
-
-    fn settings_tab(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_contents(ui));
-    }
-
-    /// Applies at once and is saved by itself, unlike the settings with a Save button.
-    fn set_theme(&mut self, ctx: &egui::Context, id: &str) {
-        theme::choose(ctx, id);
-        self.settings.theme = id.into();
-        self.draft.theme = id.into();
-        if let Err(e) = self.settings.save(&self.settings_path) {
-            self.error(format!("{e:#}"));
-        }
-    }
-
-    fn settings_contents(&mut self, ui: &mut Ui) {
-        self.account_settings(ui);
-        section(ui, "Theme");
-        if let Some(p) = panel(ui, |ui| theme::picker(ui, &self.settings.theme)) {
-            self.set_theme(ui.ctx(), p.id);
-        }
-        ui.add_space(18.0);
-        settings_group(ui, "Window", |ui| self.resolution_setting(ui));
-        settings_group(ui, "Searching", |ui| {
-            theme::name(ui, "Subtitles");
-            ui.horizontal(|ui| {
-                checkbox(ui, &mut self.draft.english_subs, "Only English subtitles");
-                ui.weak("When you click a show to find it on Nyaa. You can pick another category there");
-            });
-            ui.end_row();
-        });
-        settings_group(ui, "Downloads", |ui| {
-            let d = &mut self.draft;
-            theme::name(ui, "Download folder");
-            ui.horizontal(|ui| {
-                ui.label(d.download_dir.display().to_string());
-                if button(ui, "Change…").clicked() {
-                    let (tx, ctx, start) = (self.tx.clone(), ui.ctx().clone(), d.download_dir.clone());
-                    std::thread::spawn(move || {
-                        if let Some(path) = rfd::FileDialog::new().set_directory(start).pick_folder() {
-                            let _ = tx.send(Event::PickedFolder(path));
-                            ctx.request_repaint();
-                        }
-                    });
-                }
-            });
-            ui.end_row();
-
-            for (name, value) in [("Download limit", &mut d.download_limit), ("Upload limit", &mut d.upload_limit)] {
-                let label = theme::name(ui, name);
-                ui.horizontal(|ui| {
-                    ui.add(theme::Soft(egui::DragValue::new(value).range(0..=2_000_000).speed(10).suffix(" KiB/s"))).labelled_by(label.id);
-                    ui.weak("0 means no limit");
-                });
-                ui.end_row();
-            }
-
-            let label = theme::name(ui, "Downloads at once");
-            ui.add(theme::Soft(egui::DragValue::new(&mut d.active_downloads).range(1..=50))).labelled_by(label.id);
-            ui.end_row();
-
-            theme::name(ui, "Seeding");
-            ui.horizontal(|ui| {
-                let label = checkbox(ui, &mut d.stop_seeding, "Stop at ratio");
-                ui.add_enabled(d.stop_seeding, theme::Soft(egui::DragValue::new(&mut d.stop_ratio).range(0.0..=100.0).speed(0.05).fixed_decimals(2))).labelled_by(label.id);
-                ui.weak("1.00 means you have uploaded as much as you downloaded");
-            });
-            ui.end_row();
-
-        });
-        section(ui, "Storage");
-        panel(ui, |ui| self.storage_settings(ui));
-        ui.add_space(18.0);
-        settings_group(ui, "Watching", |ui| {
-            let d = &mut self.draft;
-            theme::name(ui, "Video player");
-            ui.horizontal(|ui| {
-                checkbox(ui, &mut d.default_player, "Always use the Windows default player");
-                ui.weak(if self.mpv.is_some() { "Otherwise mpv, which remembers your position" } else { "mpv was not found" });
-            });
-            ui.end_row();
-            ui.label("");
-            ui.add_enabled_ui(self.mpv.is_some() && !d.default_player, |ui| {
-                checkbox(ui, &mut d.own_window, "Play in a separate mpv window, not inside the app")
-            });
-            ui.end_row();
-
-            theme::name(ui, "Discord");
-            ui.horizontal(|ui| {
-                let available = self.discord.is_available();
-                ui.add_enabled_ui(available, |ui| checkbox(ui, &mut d.discord, "Show what I'm watching on my profile"));
-                ui.weak(if available { "Others see the show, the episode and the time. Needs mpv" } else { "Not set up in this version" });
-            });
-            ui.end_row();
-
-            theme::name(ui, "Names and posters");
-            ui.horizontal(|ui| {
-                checkbox(ui, &mut d.anilist, "Get them from AniList");
-                ui.weak("Sends the show names found in your file names to anilist.co");
-            });
-            ui.end_row();
-
-            theme::name(ui, "Skip button");
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(d.anilist, |ui| checkbox(ui, &mut d.aniskip, "Find openings and endings with AniSkip"));
-                ui.weak("Sends the show and episode to aniskip.com if the video has no chapters for them");
-            });
-            ui.end_row();
-
-        });
-        settings_group(ui, "Connection", |ui| {
-            let d = &mut self.draft;
-            let label = theme::name(ui, "Incoming port");
-            ui.horizontal(|ui| {
-                ui.add(theme::Soft(egui::DragValue::new(&mut d.port).range(1024..=65535))).labelled_by(label.id);
-                checkbox(ui, &mut d.port_forwarding, "Ask the router to open it (UPnP)");
-            });
-            ui.end_row();
-        });
-        settings_group(ui, "Updates", |ui| self.update_setting(ui));
-        ui.horizontal(|ui| {
-            let changed = self.draft != self.settings;
-            if ui.add_enabled(changed, theme::primary("Save")).clicked() {
-                match self.draft.save(&self.settings_path) {
-                    Ok(()) => {
-                        self.settings = self.draft.clone();
-                        self.engine.send(Command::Configure(self.settings.engine_config()));
-                        self.info("Settings saved. The download folder applies to new downloads.");
-                    }
-                    Err(e) => self.error(format!("{e:#}")),
-                }
-            }
-            if ui.add_enabled(changed, Button::new("Undo changes")).clicked() {
-                self.draft = self.settings.clone();
-            }
-        });
-        ui.add_space(28.0); // or the buttons touch the edge of the window
-    }
 }
 
 impl eframe::App for App {
@@ -1732,10 +1600,13 @@ fn find(client: &Client, query: &str, category: &str, filter: &str, wanted: &Wan
     Ok(found)
 }
 
+/// Between the names and the settings, and between the rows.
+const GRID_SPACING: egui::Vec2 = egui::vec2(24.0, 12.0);
+
 fn settings_group(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui)) {
     section(ui, title);
     panel(ui, |ui| {
-        egui::Grid::new(title).num_columns(2).min_col_width(140.0).spacing([24.0, 12.0]).show(ui, rows);
+        egui::Grid::new(title).num_columns(2).min_col_width(140.0).spacing(GRID_SPACING).show(ui, rows);
     });
     ui.add_space(18.0);
 }
@@ -2189,6 +2060,7 @@ pub(crate) mod tests {
         h.get_by_label("Settings").click();
         h.run_steps(3);
         save(&mut h, "4-settings.png");
+        h.get_by_label("Appearance").click();
 
         // Chosen by hand: applies at once, and is still there next time.
         h.set_size(egui::vec2(1280.0, 1000.0));

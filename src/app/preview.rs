@@ -234,6 +234,8 @@ fn preview_watch() {
     f.h.state_mut().draft.download_dir = r"D:\Anime".into();
     f.click("Settings");
     f.film(25);
+    f.click("Appearance");
+    f.film(25);
     for theme in ["Tachibana Hinano", "Dracula"] {
         f.click(theme);
         f.film(50);
@@ -252,6 +254,7 @@ fn preview_storage() {
     // The real one has the name of the Windows user in it.
     f.h.state_mut().draft.download_dir = r"D:\Anime".into();
     f.h.state_mut().tab = Tab::Settings;
+    f.h.state_mut().options.open(options::Category::Storage);
     f.wait("measured", App::is_measured);
     f.h.state_mut().example_usage();
     f.h.run_steps(60);
@@ -276,7 +279,5 @@ fn preview_storage() {
     f.film(110);
     f.click("Cancel");
     f.film(20);
-    f.over("Play in a separate mpv window, not inside the app");
-    f.film(60);
     f.end();
 }

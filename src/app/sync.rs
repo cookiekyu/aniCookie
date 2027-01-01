@@ -183,7 +183,7 @@ impl App {
                 });
                 ui.end_row();
                 theme::name(ui, "Your list");
-                ui.label("Updated when you finish an episode, and set to Completed after the last one");
+                options::wrapped(ui, |ui| _ = ui.label("Updated when you finish an episode, and set to Completed after the last one"));
                 ui.end_row();
                 if let Some(last) = &self.sync.last {
                     theme::name(ui, "Last change");
@@ -193,11 +193,13 @@ impl App {
                 return;
             }
             theme::name(ui, "Sync your list");
-            if self.account.is_linked() {
-                ui.label("AniList ended your sign-in. Finished episodes wait here until you sign in again.");
-            } else {
-                ui.label("Sign in, and finishing an episode or a show updates your AniList list by itself.");
-            }
+            options::wrapped(ui, |ui| {
+                ui.label(if self.account.is_linked() {
+                    "AniList ended your sign-in. Finished episodes wait here until you sign in again."
+                } else {
+                    "Sign in, and finishing an episode or a show updates your AniList list by itself."
+                });
+            });
             ui.end_row();
 
             let label = theme::name(ui, "1. App ID");

@@ -225,6 +225,12 @@ Windows between dark and light. The others are Tachibana Hinano (dark and light,
 VSPO! member colour), Catppuccin Mocha and Latte, Dracula, Tokyo Night, Nord, Gruvbox,
 Rosé Pine, One Dark and Monokai. To add one, add its colours to `src/palettes.rs`.
 
+### Settings
+
+**Settings** is divided into categories, listed on the left. To find a setting, type in
+**Search settings** above them, or press Ctrl+F; it shows what fits from every category, also by
+words such as "speed" or "router". **Save** stays in view and saves the changes in all categories.
+
 ### Resolution
 
 Pick a 16:9 window size under **Settings**, from 1280 × 720 to 3840 × 2160. It applies at
@@ -304,6 +310,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/watch.rs` | The Watch page and the page of each show |
 | `src/app/upnext.rs` | Going on with the next episode of a stream |
 | `src/app/cinema.rs` | The player's controls |
+| `src/app/options.rs` | The Settings page: its categories and search |
 | `src/app/profile.rs` | The Profile page |
 | `src/app/past.rs` | The history on the Watch page |
 | `src/app/presence.rs` | What the Discord status says |

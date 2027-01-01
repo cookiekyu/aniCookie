@@ -416,7 +416,7 @@ mod tests {
         settings.save(&dir.join("settings.json")).unwrap();
         let dir = dir.to_owned();
         Harness::builder()
-            .with_size([1280.0, 1700.0])
+            .with_size([1280.0, 800.0])
             .with_theme(egui::Theme::Dark)
             .allow_missing_glyphs()
             .build_eframe(move |cc| App::new(&cc.egui_ctx, &dir).unwrap())
@@ -475,6 +475,7 @@ mod tests {
             app.library.set_watched(&path(name), true);
         }
         app.tab = Tab::Settings;
+        app.options.open(options::Category::Storage);
         remeasure(&mut h, "four watched", |u| u.watched.len() == 4 && u.downloads.len() == 6 && total(&u.downloads) > total(&u.watched));
 
         press(&mut h, "Delete watched downloads…");
@@ -546,6 +547,7 @@ mod tests {
         assert!(new.exists() && h.state().library.get(&new).is_some());
 
         h.state_mut().tab = Tab::Settings;
+        h.state_mut().options.open(options::Category::Storage);
         remeasure(&mut h, "one stream", |u| u.streams.len() == 1 && total(&u.streams) > 0);
         press(&mut h, "Clear unfinished streams…");
         h.get_by_label("Delete 1 unfinished stream?");
@@ -614,6 +616,7 @@ mod tests {
         let mut h = open(tmp.path(), 26899);
         let gib = 1u64 << 30;
         h.state_mut().tab = Tab::Settings;
+        h.state_mut().options.open(options::Category::Storage);
         wait(&mut h, "measured", |a| a.storage.usage.is_some());
         h.state_mut().example_usage();
         for theme in ["hinano", "hinano-light", "nord", "auto"] {
