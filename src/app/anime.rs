@@ -249,7 +249,8 @@ impl App {
         names.retain(|n| !n.is_empty());
         names.dedup();
         self.query = names.first()?.clone();
-        self.category = CATEGORIES.iter().position(|(id, _)| *id == "1_0").unwrap_or(0);
+        let category = if self.settings.english_subs { nyaa::ENGLISH_ANIME } else { nyaa::ANIME };
+        self.category = CATEGORIES.iter().position(|(id, _)| *id == category).unwrap_or(0);
         self.filter = 0;
         self.results = None;
         self.tab = Tab::Search;

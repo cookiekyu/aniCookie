@@ -8,12 +8,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::anilist::{Show, similarity};
-use crate::nyaa::{Client, Release};
+use crate::nyaa::{Client, ENGLISH_ANIME, Release};
 use crate::titles::{normal, parse, search_text, split_season};
 use crate::wanted::Wanted;
 
-/// Anime translated into English.
-const CATEGORY: &str = "1_2";
 const DAY: u64 = 24 * 60 * 60;
 /// Older releases belong to an earlier part of the season, which can be numbered differently.
 const RECENT: u64 = 45 * DAY;
@@ -94,7 +92,7 @@ impl Follow {
     pub fn search(&self, client: &Client) -> Result<Vec<Release>> {
         let mut all: Vec<Release> = Vec::new();
         for name in self.names() {
-            for r in client.search(&name, CATEGORY, "0")? {
+            for r in client.search(&name, ENGLISH_ANIME, "0")? {
                 if all.iter().all(|a| a.info_hash != r.info_hash) {
                     all.push(r);
                 }

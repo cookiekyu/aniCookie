@@ -14,6 +14,9 @@ const SITE: &str = "https://nyaa.si/";
 const MIN_GAP: Duration = Duration::from_millis(1000);
 const MAX_BODY: u64 = 32 * 1024 * 1024;
 
+pub const ANIME: &str = "1_0";
+pub const ENGLISH_ANIME: &str = "1_2";
+
 pub const CATEGORIES: &[(&str, &str)] = &[
     ("0_0", "All categories"),
     ("1_0", "Anime"),

@@ -18,6 +18,8 @@ pub struct Settings {
     pub stop_ratio: f32,
     pub port: u16,
     pub port_forwarding: bool,
+    /// Look only for English-translated releases when a show is opened on Nyaa.
+    pub english_subs: bool,
     /// Use the Windows default player even when mpv is installed.
     pub default_player: bool,
     /// Play in a window of mpv's own instead of inside the app.
@@ -53,6 +55,7 @@ impl Default for Settings {
             stop_ratio: 1.0,
             port: 6881,
             port_forwarding: true,
+            english_subs: true,
             default_player: false,
             own_window: false,
             expire_streams: false,

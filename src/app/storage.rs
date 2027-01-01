@@ -416,7 +416,7 @@ mod tests {
         settings.save(&dir.join("settings.json")).unwrap();
         let dir = dir.to_owned();
         Harness::builder()
-            .with_size([1280.0, 1500.0])
+            .with_size([1280.0, 1700.0])
             .with_theme(egui::Theme::Dark)
             .allow_missing_glyphs()
             .build_eframe(move |cc| App::new(&cc.egui_ctx, &dir).unwrap())

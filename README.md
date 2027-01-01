@@ -103,7 +103,8 @@ The app opens on the Anime page. It lists the anime that is on now, from
 [AniList](https://anilist.co), with the time until the next episode. Use the search
 box to find any other show there. Click a cover to find the
 show on Nyaa. It searches for the English title from AniList, and for the Japanese one if
-that finds nothing. That opens the Search page, where **Open on nyaa.si** shows the same
+that finds nothing. Only English-translated releases are searched, unless you untick
+**Only English subtitles** under **Settings** or pick another category. That opens the Search page, where **Open on nyaa.si** shows the same
 results in your browser.
 
 ### Following shows

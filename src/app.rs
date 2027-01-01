@@ -1179,6 +1179,9 @@ impl App {
             } else {
                 format!("Nothing found for {}. A season that is still airing is not complete yet.", wanted.text())
             });
+            if CATEGORIES[self.category].0 == nyaa::ENGLISH_ANIME {
+                ui.weak("This category only has English-translated releases. Choose Anime to search the others too.");
+            }
             ui.add(theme::Soft(egui::Hyperlink::from_label_and_url("Open on nyaa.si", &self.results_page).open_in_new_tab(true)));
             return;
         }
@@ -1529,6 +1532,14 @@ impl App {
         }
         ui.add_space(18.0);
         settings_group(ui, "Window", |ui| self.resolution_setting(ui));
+        settings_group(ui, "Searching", |ui| {
+            theme::name(ui, "Subtitles");
+            ui.horizontal(|ui| {
+                checkbox(ui, &mut self.draft.english_subs, "Only English subtitles");
+                ui.weak("When you click a show to find it on Nyaa. You can pick another category there");
+            });
+            ui.end_row();
+        });
         settings_group(ui, "Downloads", |ui| {
             let d = &mut self.draft;
             theme::name(ui, "Download folder");

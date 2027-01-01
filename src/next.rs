@@ -5,11 +5,10 @@ use anyhow::Result;
 use crate::anilist::Show;
 use crate::follow::{Follow, group, is_dub, quality, rank};
 use crate::library::Video;
-use crate::nyaa::{Client, Release};
+use crate::nyaa::{ANIME, Client, Release};
 use crate::titles::{guess, normal, search_text};
 use crate::wanted::Wanted;
 
-const ANIME: &str = "1_0";
 const ENGLISH: &str = "Anime - English-translated";
 /// With fewer, a stream would likely stall.
 const MIN_SEEDERS: u32 = 5;

@@ -519,7 +519,10 @@ mod tests {
         let of = |name: &str| Show::from_json(&show(1, name, 12, "")).unwrap();
         a.fill_in_search(&of("First 2nd Season"), Some(5)).unwrap();
         assert_eq!((a.query.as_str(), a.wanted.season.as_str(), a.wanted.episode.as_str()), ("First", "2", "5"));
+        assert_eq!(CATEGORIES[a.category].1, "Anime - English-translated", "unless you turn that off");
+        a.settings.english_subs = false;
         a.fill_in_search(&of("First 2nd Season"), None).unwrap();
+        assert_eq!(CATEGORIES[a.category].1, "Anime");
         assert!(a.wanted.read().is_any(), "only narrowed down for one episode");
     }
 
