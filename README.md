@@ -44,7 +44,7 @@ It can also update your [AniList list](docs/guide.md#syncing-with-your-anilist-a
 finish an episode, show what you are watching [on Discord](docs/guide.md#discord-status), keep a
 [history](docs/guide.md#history), and [update itself](docs/guide.md#updates).
 
-## Get it
+## Run
 
 Nothing needs to be built. Download `anicookie.exe` from the
 [Releases page](https://github.com/cookiekyu/aniCookie/releases) and double-click it.
