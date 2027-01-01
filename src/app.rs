@@ -9,6 +9,7 @@ mod profile;
 mod storage;
 mod sync;
 mod updates;
+mod upnext;
 mod watch;
 pub mod window;
 
@@ -83,6 +84,8 @@ enum Event {
     StreamClosed { path: PathBuf, problem: Option<String> },
     LookedUp { key: String, result: Result<Option<Show>> },
     Songs { path: PathBuf, parts: Vec<skip::Part> },
+    /// The release to stream next, or `None` if none was a sure match.
+    NextFound { request: u64, result: Result<Option<Release>> },
     Refreshed { ids: Vec<i64>, result: Result<Vec<Show>> },
     GotPicture { of: (i64, Art), texture: Option<egui::TextureHandle> },
     FixFound { text: String, result: Result<Vec<Show>> },
@@ -258,6 +261,10 @@ pub struct App {
     cinema: Option<cinema::Cinema>,
     /// Those that mpv is still closing.
     leaving: Vec<cinema::Cinema>,
+    /// What to go on with once this video is closed.
+    after: Option<(PathBuf, upnext::Next)>,
+    coming: Option<upnext::Coming>,
+    next_request: u64,
     discord: Discord,
     /// What the Discord status is about.
     watching: Option<presence::Watching>,
@@ -354,6 +361,9 @@ impl App {
             stage: None,
             cinema: None,
             leaving: Vec::new(),
+            after: None,
+            coming: None,
+            next_request: 0,
             discord: Discord::new(),
             watching: None,
             updates: updates::Updates::new(),
@@ -468,6 +478,7 @@ impl App {
             return;
         }
         self.playing.insert(path.to_owned());
+        self.coming = None;
         self.message = None;
         self.library.touch(path);
         self.library_changed();
@@ -720,6 +731,7 @@ impl App {
                 Event::Update(news) => self.update_news(ctx, news),
                 Event::StreamReady { hash, title, result } => {
                     self.fetching.remove(&hash);
+                    self.coming = None;
                     match result {
                         Ok((data, info)) => {
                             self.took(&hash);
@@ -729,7 +741,13 @@ impl App {
                     }
                 }
                 Event::Measured(usage) => self.measured(usage),
-                Event::StreamClosed { path, problem } => self.stream_closed(&path, problem),
+                Event::StreamClosed { path, problem } => {
+                    self.stream_closed(&path, problem);
+                    if let Some((_, next)) = self.after.take_if(|(of, _)| *of == path) {
+                        self.play_next(ctx, next);
+                    }
+                }
+                Event::NextFound { request, result } => self.next_found(ctx, request, result),
                 Event::LookedUp { key, result } => {
                     self.looking_up = false;
                     match result {
@@ -804,6 +822,7 @@ impl App {
         if !first.is_file() {
             return self.error(format!("{} is no longer there", first.display()));
         }
+        self.coming = None;
         self.message = None;
         let Some(mpv) = self.mpv.clone().filter(|_| !self.settings.default_player) else {
             if let Err(e) = opener::open(first) {

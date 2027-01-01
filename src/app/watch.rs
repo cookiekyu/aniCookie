@@ -1,5 +1,6 @@
 //! The Watch page: cover cards for every show, and a page per show with its episodes.
 
+use super::upnext::Next;
 use super::*;
 use crate::theme::{Card, CardClicks, column, cover_fit, grid, panel, parse_color, section, shade};
 use eframe::egui::{Rect, pos2, vec2};
@@ -16,6 +17,8 @@ enum Act {
     Delete(Vec<String>),
     /// Looks for the next episode on Nyaa.
     Find(Show, u32),
+    /// Streams it right away.
+    Next(Next),
     /// One episode of a stream.
     DeleteEpisode(Video),
     Fix(Fix),
@@ -78,10 +81,22 @@ impl Shelf {
 
     /// The episode after the last one here, if there can be one yet.
     fn after(&self) -> Option<(&Show, u32)> {
-        let show = self.show.as_ref().filter(|s| !s.is_film())?;
         let next = self.videos.iter().filter_map(|(_, n)| *n).max()? + 1;
-        let exists = show.episodes.is_none_or(|all| next <= all) && show.next.is_none_or(|(coming, _)| next < coming);
-        exists.then_some((show, next))
+        Some((self.can_have(next)?, next))
+    }
+
+    /// The show, if it has this episode and it has aired.
+    pub(super) fn can_have(&self, episode: u32) -> Option<&Show> {
+        let show = self.show.as_ref().filter(|s| !s.is_film())?;
+        let exists = show.episodes.is_none_or(|all| episode <= all) && show.next.is_none_or(|(coming, _)| episode < coming);
+        exists.then_some(show)
+    }
+
+    /// What to go on with when everything here is watched.
+    fn up_next(&self) -> Option<(u32, Next)> {
+        let (show, episode) = self.after().filter(|_| self.left() == 0)?;
+        let (seen, _) = self.videos.iter().find(|(_, n)| *n == Some(episode - 1))?;
+        Some((episode, Next::Find { show: show.clone(), episode, seen: seen.clone() }))
     }
 
     /// For example `Resume episode 2`.
@@ -217,6 +232,7 @@ impl App {
                 }
             }
             Some(Act::Find(show, episode)) => self.find_episode(&ctx, &show, Some(episode)),
+            Some(Act::Next(next)) => self.play_next(&ctx, next),
             Some(Act::DeleteEpisode(video)) => self.delete_episode(&video),
             Some(Act::Mark(path, watched)) => {
                 let before = self.library.get(&path).is_some_and(|v| v.watched);
@@ -275,11 +291,16 @@ impl App {
                 if let Some(loaded) = fresh.map(|(v, _)| self.loaded(v)).filter(|l| *l > 0.0 && *l < 1.0) {
                     note += &format!(", {} loaded", percent(loaded));
                 }
-                let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), playing || done, width);
-                if clicks.play
-                    && let Some((v, _)) = next
-                {
-                    *act = Some(Act::Stream(v.clone()));
+                let looking = shelf.show.as_ref().is_some_and(|s| self.looking_for(s));
+                let after = shelf.up_next().filter(|_| !playing && !looking);
+                let play = match &after {
+                    Some((episode, _)) => format!("Play episode {episode}"),
+                    None if playing || done => String::new(),
+                    None => shelf.play_text(),
+                };
+                let clicks = self.card(ui, shelf, &note, playing.then(|| "Playing".into()), &play, width);
+                if clicks.play {
+                    *act = after.map(|(_, n)| Act::Next(n)).or(next.map(|(v, _)| Act::Stream(v.clone())));
                 } else if clicks.open {
                     *act = Some(Act::Open(shelf.id.clone()));
                 }
@@ -329,7 +350,7 @@ impl App {
             };
             let note = shelf.progress_text().unwrap_or_else(files);
             let badge = (all > 1 && left > 0).then(|| left.to_string());
-            let clicks = self.card(ui, shelf, &note, badge, false, width);
+            let clicks = self.card(ui, shelf, &note, badge, &shelf.play_text(), width);
             if clicks.play {
                 *act = Some(shelf.play_from(shelf.next()));
             } else if clicks.open {
@@ -352,8 +373,7 @@ impl App {
         }
     }
 
-    fn card(&self, ui: &mut Ui, shelf: &Shelf, note: &str, badge: Option<String>, busy: bool, width: f32) -> CardClicks {
-        let play = if busy { String::new() } else { shelf.play_text() };
+    fn card(&self, ui: &mut Ui, shelf: &Shelf, note: &str, badge: Option<String>, play: &str, width: f32) -> CardClicks {
         let card = Card {
             title: &shelf.title,
             note,
@@ -361,7 +381,7 @@ impl App {
             color: shelf.show.as_ref().and_then(|s| parse_color(&s.color)),
             progress: shelf.progress(),
             badge,
-            play: &play,
+            play,
             hint: "",
         };
         ui.push_id(&shelf.id, |ui| card.show(ui, width)).inner
@@ -488,11 +508,20 @@ impl App {
         let playing = self.busy(shelf);
         let text = if playing { "Playing".into() } else { shelf.play_text() };
         // With everything watched, the next one is what you came for.
-        let after = shelf.after().filter(|_| shelf.left() == 0 && !playing);
-        if let Some((show, episode)) = after {
-            let find = theme::primary(format!("Find episode {episode}"));
-            if ui.add_sized(size, find).on_hover_text("Searches Nyaa for it").clicked() {
-                *act = Some(Act::Find(show.clone(), episode));
+        let after = shelf.up_next().filter(|_| !playing);
+        let looking = shelf.show.as_ref().is_some_and(|s| self.looking_for(s));
+        if let Some((episode, next)) = &after {
+            let text = if looking { format!("Looking for episode {episode}") } else { format!("Play episode {episode}") };
+            let play = ui.add_enabled_ui(!looking, |ui| ui.add_sized(size, theme::primary(text))).inner;
+            if play.on_hover_text("Streams it from the same group if possible, in the same quality").clicked() {
+                *act = Some(Act::Next(next.clone()));
+            }
+            ui.add_space(8.0);
+            let find = ui.add_sized(size, Button::new(format!("Find episode {episode}")));
+            if find.on_hover_text("Searches Nyaa, to choose a release yourself").clicked()
+                && let Some(show) = &shelf.show
+            {
+                *act = Some(Act::Find(show.clone(), *episode));
             }
             ui.add_space(8.0);
         }
@@ -501,7 +530,7 @@ impl App {
             *act = Some(Act::Stream(v.clone()));
         }
         ui.add_space(8.0);
-        if ui.add_enabled_ui(!playing, |ui| ui.add_sized(size, Button::new("Delete")).clicked()).inner {
+        if ui.add_enabled_ui(!playing && !looking, |ui| ui.add_sized(size, Button::new("Delete")).clicked()).inner {
             *act = Some(Act::Delete(all.iter().map(|t| t.id.clone()).collect()));
         }
     }
@@ -704,6 +733,7 @@ mod tests {
             wait(&mut h, "its file is deleted", |a| !path.exists() && a.library.get(&path).is_some_and(|v| v.watched));
             assert_eq!(h.state().streams.len(), i + 1, "still listed");
             h.get_by_label(&format!("Find episode {}", i + 2));
+            h.get_by_label(&format!("Play episode {}", i + 2));
             assert!(h.query_all_by_label("Play again").next().is_some());
             paths.push(path);
         }
@@ -719,6 +749,28 @@ mod tests {
         h.get_by_label("Moonlit Road").click();
         h.run_steps(30);
         h.get_by_label("Find episode 3");
+
+        // One press looks for it, unless it is here already.
+        let next = |a: &App, i: usize| a.after_video(&paths[i]);
+        assert!(matches!(next(h.state(), 0), Some((2, Next::Here(v))) if v.path == paths[1]));
+        assert!(matches!(next(h.state(), 1), Some((3, Next::Find { episode: 3, .. }))));
+        let ctx = h.ctx.clone();
+        h.state_mut().mpv = None;
+        h.get_by_label("Play episode 3").click();
+        h.run_steps(3);
+        assert!(h.state().coming.is_none() && h.state().message.as_ref().is_some_and(|m| m.error), "needs mpv");
+        h.state_mut().expect_next(3);
+        h.run_steps(3);
+        h.get_by_label("Looking for episode 3");
+        h.state_mut().next_found(&ctx, 99, Ok(None));
+        assert!(h.state().coming.is_some(), "an answer to something older");
+        h.state_mut().next_found(&ctx, 1, Err(anyhow::anyhow!("no connection")));
+        assert!(h.state().coming.is_none() && h.state().tab == Tab::Watch);
+        h.state_mut().expect_next(3);
+        h.state_mut().next_found(&ctx, 1, Ok(None));
+        assert!(h.state().tab == Tab::Search && h.state().wanted.episode == "3", "you choose it yourself");
+        h.state_mut().tab = Tab::Watch;
+        h.run_steps(30);
 
         // A third one is the last, so there is nothing to look for after it.
         let shelf = |last: u32| Shelf { videos: vec![(Video::default(), Some(last))], ..h.state().stream_shelves().remove(0).0 };

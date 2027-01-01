@@ -104,7 +104,7 @@ impl Follow {
     }
 
     /// The episode, if the release holds just one of this show and season.
-    fn episode(&self, r: &Release) -> Option<u32> {
+    pub fn episode(&self, r: &Release) -> Option<u32> {
         let episode = crate::wanted::single(&r.title)?;
         let names = self.names();
         let is_name = |title: &str| {
@@ -215,9 +215,14 @@ pub fn is_made_by(title: &str, by: &str, height: u32) -> bool {
     (by.trim().is_empty() || normal(&group(title)) == normal(by)) && (height == 0 || quality(title) == Some(height))
 }
 
-fn rank(r: &Release) -> (bool, bool, bool, bool, u32) {
+pub fn is_dub(title: &str) -> bool {
     static DUB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\benglish dub\b|\[dub\]").unwrap());
-    (!DUB.is_match(&r.title), !r.remake, quality(&r.title) == Some(1080), r.trusted, r.seeders)
+    DUB.is_match(title)
+}
+
+/// The best release has the highest.
+pub fn rank(r: &Release) -> (bool, bool, bool, bool, u32) {
+    (!is_dub(&r.title), !r.remake, quality(&r.title) == Some(1080), r.trusted, r.seeders)
 }
 
 /// What is between round brackets, such as other names of the show.
@@ -227,7 +232,7 @@ fn in_brackets(title: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Who made a release: `[Group] Show` or `Show.1080p.x264-Group`. Empty if it does not say.
-fn group(title: &str) -> String {
+pub fn group(title: &str) -> String {
     static FIRST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:\[([^\]]+)\]|【([^】]+)】)").unwrap());
     static CODEC: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:26[45]|hevc|avc|av1|xvid)-([^\s\[(]+)").unwrap());
@@ -241,7 +246,7 @@ fn group(title: &str) -> String {
 }
 
 /// The nearest usual height; some services use odd ones such as 1462p.
-fn quality(title: &str) -> Option<u32> {
+pub fn quality(title: &str) -> Option<u32> {
     static SIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:(\d{3,4})p|\d{3,4}x(\d{3,4}))\b").unwrap());
     let height = SIZE.captures(title).and_then(|c| c.get(1).or(c.get(2))?.as_str().parse::<u32>().ok());
     match height {

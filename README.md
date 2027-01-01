@@ -135,8 +135,13 @@ when you close the player after watching at least 90%. If you stop earlier, they
 stay so you can resume from the Watch page, or press Delete there.
 
 The show itself stays on the Watch page when you finish an episode, with all the episodes you
-streamed of it together. Once you have watched them all, **Find episode 2** looks for the next one on Nyaa. **Delete**
-takes the show off the page.
+streamed of it together. **Delete** takes the show off the page.
+
+Once you have watched them all, **Play episode 2** streams the next one right away. The player
+offers it too, when an episode is 90% over. It takes the release of the same group if it can, or else the
+best English-translated one from another group, always in the quality you just watched. If no release
+with at least 5 seeders clearly is that episode, the Search page opens for you to choose.
+**Find episode 2** goes there directly.
 
 If the torrent holds several episodes, its page lists them all. Each one downloads
 when you play it and is deleted by itself once watched.
@@ -167,6 +172,7 @@ list what the video has. **Previous** and **Next** are there for downloads with 
 | F, or a double click | Fullscreen. Esc leaves it |
 | H | Hide or show the controls |
 | S | Skip the opening or ending |
+| N | Play the next episode of a stream, once it is offered |
 
 **Skip opening** and **Skip ending** appear, see-through, for the first 10 seconds of the song.
 After that they show with the controls. The times come from the video's chapters. If it has none
@@ -279,6 +285,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | --- | --- |
 | `assets` | The icon. `icon-small.svg` is for 24 pixels and less in `icon.ico` |
 | `src/app.rs` | The window |
+| `src/next.rs` | Picks the release of the next episode to stream |
 | `src/nyaa.rs` | Search and torrent files from nyaa.si |
 | `src/engine.rs` | Runs libtorrent on its own thread |
 | `src/library.rs` | Downloaded videos, positions and watched marks |
@@ -294,6 +301,7 @@ shows the show, the episode, the time and the cover while a video plays. It is o
 | `src/app/anime.rs` | The Anime page |
 | `src/app/window.rs` | Moving, resizing and closing the window, which has no title bar |
 | `src/app/watch.rs` | The Watch page and the page of each show |
+| `src/app/upnext.rs` | Going on with the next episode of a stream |
 | `src/app/cinema.rs` | The player's controls |
 | `src/app/profile.rs` | The Profile page |
 | `src/app/past.rs` | The history on the Watch page |

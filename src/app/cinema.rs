@@ -12,6 +12,8 @@ use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 const AWAKE: Duration = Duration::from_millis(2000);
 /// A mouse that moves less than this, in points, is lying still.
 const STILL: f32 = 2.0;
+/// From here on a video counts as watched, and the next episode is offered.
+const NEARLY: f64 = 0.9;
 /// How far into a song the skip button stays, in seconds. After that it only shows with the controls.
 const OFFER: f64 = 10.0;
 
@@ -31,6 +33,13 @@ pub(super) struct Cinema {
     raised: f64,
     /// The video that AniSkip was asked about, and what it said.
     asked: Option<(PathBuf, Vec<Part>)>,
+}
+
+#[derive(PartialEq)]
+enum Press {
+    Nothing,
+    Back,
+    Next,
 }
 
 /// What playing inside the app needs to give to mpv.
@@ -60,6 +69,25 @@ pub(super) fn stage(frame: &eframe::Frame) -> Option<isize> {
     }
 }
 
+/// A see-through button in the lower right corner of `area`, so that you still see the video behind it.
+/// `row` counts up from the lowest. Returns whether it was clicked.
+fn glass(ui: &Ui, area: Rect, row: u8, id: &str, name: &str, shown: f32) -> bool {
+    let max = area.max - vec2(28.0, 112.0 + 52.0 * f32::from(row));
+    let place = Rect::from_min_max(max - vec2(150.0, 42.0), max);
+    let button = ui.interact(place, egui::Id::unique(id), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let hover = ui.ctx().animate_bool_with_time(egui::Id::unique((id, "hover")), button.hovered(), 0.14);
+    let between = |rest: f32, full: f32| egui::lerp(rest..=full, hover) * shown;
+    ui.painter().rect_filled(place, 6, Color32::BLACK.gamma_multiply(between(0.3, 0.8)));
+    let line = Stroke::new(1.0, Color32::WHITE.gamma_multiply(between(0.35, 0.9)));
+    ui.painter().rect_stroke(place, 6, line, egui::StrokeKind::Inside);
+    let font = theme::bold(name, 15.0).color(Color32::PLACEHOLDER);
+    let text = egui::WidgetText::from(font).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+    let color = Color32::WHITE.gamma_multiply(between(0.65, 1.0));
+    ui.painter().galley(place.center() - text.size() / 2.0, text, color);
+    button.clicked()
+}
+
 impl Cinema {
     fn path(&self, live: &Live) -> Option<PathBuf> {
         self.stream.clone().or_else(|| live.path.clone())
@@ -75,7 +103,6 @@ impl Cinema {
         live.songs.iter().chain(found).find(|p| (p.start..p.end - 1.0).contains(&now)).cloned()
     }
 
-    /// See-through, so that you still see the video behind it.
     fn skip_button(&mut self, ui: &Ui, area: Rect, live: &Live) {
         let song = self.song(live);
         let key = song.is_some() && !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S));
@@ -83,21 +110,25 @@ impl Cinema {
         let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("skip shown"), offered, 0.3);
         let Some(song) = song.filter(|_| shown > 0.0) else { return };
         let name = if song.song == Song::Opening { "Skip opening" } else { "Skip ending" };
-        let place = Rect::from_min_max(area.max - vec2(28.0 + 150.0, 112.0 + 42.0), area.max - vec2(28.0, 112.0));
-        let button = ui.interact(place, egui::Id::unique("skip"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-        let hover = ui.ctx().animate_bool_with_time(egui::Id::unique("skip hover"), button.hovered(), 0.14);
-        let between = |rest: f32, full: f32| egui::lerp(rest..=full, hover) * shown;
-        ui.painter().rect_filled(place, 6, Color32::BLACK.gamma_multiply(between(0.3, 0.8)));
-        let line = Stroke::new(1.0, Color32::WHITE.gamma_multiply(between(0.35, 0.9)));
-        ui.painter().rect_stroke(place, 6, line, egui::StrokeKind::Inside);
-        let font = theme::bold(name, 15.0).color(Color32::PLACEHOLDER);
-        let text = egui::WidgetText::from(font).into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
-        let color = Color32::WHITE.gamma_multiply(between(0.65, 1.0));
-        ui.painter().galley(place.center() - text.size() / 2.0, text, color);
-        if button.clicked() || key {
+        if glass(ui, area, 0, "skip", name, shown) || key {
             self.control.jump(song.end.min(live.duration));
         }
+    }
+
+    /// Offers the next episode near the end. Returns whether it was pressed.
+    fn next_button(&self, ui: &Ui, area: Rect, live: &Live, episode: u32) -> bool {
+        let key = !egui::Popup::is_any_open(ui.ctx()) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::N));
+        let now = self.position(live);
+        let offered = now < live.duration * NEARLY + OFFER || now > live.duration - OFFER || self.awake();
+        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("next shown"), offered, 0.3);
+        let row = u8::from(self.song(live).is_some()); // above the one that skips the ending
+        key || shown > 0.0 && glass(ui, area, row, "next", &format!("Play episode {episode}"), shown)
+    }
+
+    /// The stream that is about to end.
+    fn ending(&self) -> Option<&Path> {
+        let live = self.control.live();
+        self.stream.as_deref().filter(|_| live.duration > 0.0 && live.position >= live.duration * NEARLY)
     }
 
     fn position(&self, live: &Live) -> f64 {
@@ -195,8 +226,8 @@ impl Cinema {
         }
     }
 
-    /// Returns whether to stop.
-    fn show(&mut self, ui: &mut Ui) -> bool {
+    /// `next` is the episode to offer.
+    fn show(&mut self, ui: &mut Ui, next: Option<u32>) -> Press {
         self.keys(ui);
         self.wheel(ui);
         let live = self.control.live();
@@ -219,6 +250,9 @@ impl Cinema {
         let started = live.duration > 0.0;
         if started {
             self.skip_button(ui, all, &live);
+            if next.is_some_and(|episode| self.next_button(ui, all, &live, episode)) {
+                return Press::Next;
+            }
         }
         if !started {
             let spinner = egui::Spinner::new().size(36.0).color(Color32::WHITE);
@@ -227,7 +261,7 @@ impl Cinema {
         if started && !self.awake() {
             ui.ctx().set_cursor_icon(CursorIcon::None);
             self.raise_subtitles(0.0);
-            return false;
+            return Press::Nothing;
         }
         self.raise_subtitles(bottom.height() / all.height());
         ui.ctx().request_repaint_after(AWAKE);
@@ -303,7 +337,7 @@ impl Cinema {
                 }
             });
         });
-        stop
+        if stop { Press::Back } else { Press::Nothing }
     }
 
     /// Lists what this video has, to switch between.
@@ -398,9 +432,14 @@ impl App {
     /// Returns whether the video takes the place of the pages.
     pub(super) fn cinema(&mut self, ui: &mut Ui) -> bool {
         self.leaving.retain(|c| !c.control.live().closed);
+        let next = self.cinema.as_ref().and_then(Cinema::ending).and_then(|path| Some((path.to_owned(), self.after_video(path)?)));
         let Some(cinema) = &mut self.cinema else { return false };
         let closed = cinema.control.live().closed;
-        if closed || cinema.show(ui) {
+        let press = if closed { Press::Back } else { cinema.show(ui, next.as_ref().map(|(_, (episode, _))| *episode)) };
+        if press != Press::Nothing {
+            if press == Press::Next {
+                self.after = next.map(|(path, (_, next))| (path, next));
+            }
             self.leave_cinema(ui.ctx());
             return false;
         }

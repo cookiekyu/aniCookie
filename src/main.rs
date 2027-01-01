@@ -9,6 +9,7 @@ mod follow;
 mod history;
 mod library;
 mod moving;
+mod next;
 mod nyaa;
 mod palettes;
 mod player;
