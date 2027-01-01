@@ -99,6 +99,11 @@ for the songs, the app asks [AniSkip](https://aniskip.com), where viewers collec
 the show's MyAnimeList number, the episode number and the length of the video. You can turn that
 off under **Settings**, Watching. Without times from either, there is no button.
 
+The volume, audio and subtitles you choose stay for the next video, of any show, also after you
+close the app. The app looks for the same language in it, and tells full subtitles from those with only
+signs and songs. If a video does not have your language, it plays as it would otherwise, and your
+choice stays for the one after it. This does not work in a separate mpv window.
+
 To use a separate mpv window instead, tick that under **Settings**, Watching. The app also
 does this by itself on a PC without DirectX 12.
 

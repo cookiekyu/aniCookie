@@ -14,6 +14,7 @@ use eframe::egui::Context as Ctx;
 use serde_json::{Value, json};
 
 use crate::skip::{self, Part};
+use crate::taste::Taste;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
@@ -197,7 +198,9 @@ pub enum Kind {
 pub struct Track {
     pub kind: Kind,
     pub id: i64,
-    /// Such as "English", if the file says.
+    /// Such as `eng`, if the file says.
+    pub code: Option<String>,
+    /// Such as "English", from the code.
     pub language: Option<String>,
     /// Different for each track of its kind.
     pub name: String,
@@ -214,7 +217,8 @@ fn tracks(list: &Value) -> Vec<Track> {
             _ => continue,
         };
         let Some(id) = t["id"].as_i64() else { continue };
-        let language = t["lang"].as_str().filter(|l| !l.is_empty() && *l != "und").map(language);
+        let code = t["lang"].as_str().filter(|l| !l.is_empty() && *l != "und").map(str::to_owned);
+        let language = code.as_deref().map(language);
         let title = t["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
         let mut name = match (&language, title) {
             (Some(l), Some(t)) if t.to_lowercase().contains(&l.to_lowercase()) => t.to_owned(),
@@ -226,13 +230,13 @@ fn tracks(list: &Value) -> Vec<Track> {
         if found.iter().any(|f| f.kind == kind && f.name == name) {
             name = format!("{name} ({id})");
         }
-        found.push(Track { kind, id, language, name, selected: t["selected"] == true });
+        found.push(Track { kind, id, code, language, name, selected: t["selected"] == true });
     }
     found
 }
 
 /// The name of a language from its code, such as `jpn` or `pt-BR`.
-fn language(code: &str) -> String {
+pub fn language(code: &str) -> String {
     let (main, region) = code.split_once(['-', '_']).unwrap_or((code, ""));
     let name = match main.to_lowercase().as_str() {
         "ja" | "jpn" => "Japanese",
@@ -285,19 +289,27 @@ pub struct Live {
 #[derive(Clone)]
 pub struct Control {
     live: Arc<Mutex<Live>>,
+    taste: Arc<Mutex<Taste>>,
     commands: Sender<Value>,
     waiting: Arc<Mutex<Receiver<Value>>>,
     ctx: Ctx,
 }
 
 impl Control {
-    pub fn new(ctx: Ctx) -> Self {
+    /// `taste` is what you chose before; each video starts with it.
+    pub fn new(ctx: Ctx, taste: Taste) -> Self {
         let (commands, waiting) = channel();
-        Self { live: Default::default(), commands, waiting: Arc::new(Mutex::new(waiting)), ctx }
+        let live = Live { volume: taste.volume.unwrap_or(100.0), ..Default::default() };
+        Self { live: Arc::new(Mutex::new(live)), taste: Arc::new(Mutex::new(taste)), commands, waiting: Arc::new(Mutex::new(waiting)), ctx }
     }
 
     pub fn live(&self) -> Live {
         self.live.lock().unwrap().clone()
+    }
+
+    /// With what you chose since.
+    pub fn taste(&self) -> Taste {
+        self.taste.lock().unwrap().clone()
     }
 
     /// A command with its arguments, as a list.
@@ -313,10 +325,46 @@ impl Control {
 
     /// Between 0 and 100, or what it was if that is louder.
     pub fn louder(&self, by: f64) {
-        let mut live = self.live.lock().unwrap();
+        let before = self.live.lock().unwrap().volume;
+        self.set_volume((before + by).clamp(0.0, before.max(100.0)));
+    }
+
+    pub fn set_volume(&self, to: f64) {
+        let to = to.round();
         // Kept here too, so that quick steps add up.
-        live.volume = (live.volume + by).clamp(0.0, live.volume.max(100.0)).round();
-        self.send(json!(["set_property", "volume", live.volume]));
+        self.live.lock().unwrap().volume = to;
+        self.taste.lock().unwrap().volume = Some(to);
+        self.send(json!(["set_property", "volume", to]));
+    }
+
+    /// Changes to the track with this id, or to none with 0.
+    pub fn choose(&self, kind: Kind, id: i64) {
+        let mut live = self.live.lock().unwrap();
+        for t in live.tracks.iter_mut().filter(|t| t.kind == kind) {
+            t.selected = t.id == id;
+        }
+        let track = live.tracks.iter().find(|t| t.kind == kind && t.id == id);
+        let mut taste = self.taste.lock().unwrap();
+        taste.choose(kind, track);
+        self.send(select(kind, id));
+        if let Some(code) = taste.audio_code().filter(|_| kind == Kind::Audio) {
+            self.send(json!(["set_property", "alang", code])); // for the videos after this one
+        }
+    }
+
+    /// Changes to the next track. After the last subtitles come none.
+    pub fn choose_next(&self, kind: Kind) {
+        let live = self.live();
+        let tracks: Vec<_> = live.tracks.iter().filter(|t| t.kind == kind).collect();
+        let next = tracks.iter().position(|t| t.selected).map_or(0, |at| at + 1);
+        let to = match tracks.get(next) {
+            Some(t) => t.id,
+            None if kind == Kind::Subtitles => 0,
+            None => tracks.first().map_or(0, |t| t.id),
+        };
+        if !tracks.is_empty() {
+            self.choose(kind, to);
+        }
     }
 
     fn change(&self, change: impl FnOnce(&mut Live)) {
@@ -345,6 +393,7 @@ impl Control {
 
     fn serve(&self, link: &mut BufReader<File>, waiting: &Receiver<Value>) -> Result<()> {
         ask(link, &json!(["disable_event", "all"]))?;
+        let mut set_up = Value::Null; // the video that got the tracks you like
         loop {
             match waiting.recv_timeout(Duration::from_millis(100)) {
                 Ok(command) => _ = ask(link, &command)?,
@@ -359,8 +408,17 @@ impl Control {
             let (position, duration) = (get("time-pos")?, get("duration")?);
             let (paused, volume) = (get("pause")?, get("volume")?);
             let (at, count) = (get("playlist-pos")?, get("playlist-count")?);
-            let tracks = tracks(&get("track-list")?);
+            let mut tracks = tracks(&get("track-list")?);
             let songs = skip::from_chapters(&get("chapter-list")?, duration.as_f64().unwrap_or(0.0));
+            if path != set_up && position.is_number() && !tracks.is_empty() {
+                let taste = self.taste();
+                for kind in [Kind::Audio, Kind::Subtitles] {
+                    let Some(id) = taste.pick(&tracks, kind) else { continue };
+                    ask(link, &select(kind, id))?;
+                    tracks.iter_mut().filter(|t| t.kind == kind).for_each(|t| t.selected = t.id == id);
+                }
+                set_up = path.clone();
+            }
             self.change(|live| {
                 live.title = title.as_str().unwrap_or_default().to_owned();
                 live.path = path.as_str().map(|p| p.replace('/', "\\").into());
@@ -375,6 +433,12 @@ impl Control {
             });
         }
     }
+}
+
+/// The command for a track, or for none with 0.
+fn select(kind: Kind, id: i64) -> Value {
+    let property = if kind == Kind::Audio { "aid" } else { "sid" };
+    json!(["set_property", property, if id == 0 { json!("no") } else { json!(id) }])
 }
 
 /// Sends a command and returns the data of its answer, if any.
@@ -498,7 +562,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let control = Control::new(Ctx::default());
+        let control = Control::new(Ctx::default(), Taste::default());
         let (link, path) = (control.clone(), clip.clone());
         let playing = std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -530,5 +594,82 @@ mod tests {
         let last = playing.join().unwrap().pop().unwrap();
         assert!(control.live().closed);
         assert!(last.now == Now::Closed && !last.ended && (29.5..30.5).contains(&last.position), "{last:?}");
+    }
+
+    /// Uses the real mpv, with no window or sound.
+    #[test]
+    #[ignore = "needs mpv and ffmpeg"]
+    fn real_mpv_keeps_your_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("text.srt");
+        std::fs::write(&text, "1\n00:00:00,000 --> 00:00:50,000\nHello\n").unwrap();
+        // The second video has its tracks in another order and with other names.
+        let clip = |name: &str, tracks: [(&str, &str); 4]| {
+            let path = dir.path().join(name);
+            let mut make = Command::new("ffmpeg");
+            make.args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=60:size=160x120:rate=10", "-f", "lavfi", "-i", "sine=duration=60"]);
+            make.arg("-i").arg(&text).args(["-map", "0", "-map", "1", "-map", "1", "-map", "2", "-map", "2"]);
+            for ((language, title), at) in tracks.iter().zip(["a:0", "a:1", "s:0", "s:1"]) {
+                make.arg(format!("-metadata:s:{at}")).arg(format!("language={language}"));
+                make.arg(format!("-metadata:s:{at}")).arg(format!("title={title}"));
+            }
+            assert!(make.args(["-disposition:a:0", "default", "-disposition:s:0", "default"]).arg(&path).status().unwrap().success());
+            path
+        };
+        let a = clip("a.mkv", [("jpn", ""), ("eng", "Dub"), ("eng", "Full"), ("spa", "")]);
+        let b = clip("b.mkv", [("jpn", "Stereo"), ("eng", "English 2.0"), ("eng", "Signs"), ("spa", "Latin")]);
+        let c = clip("c.mkv", [("eng", ""), ("jpn", ""), ("spa", ""), ("eng", "")]);
+        let start = |paths: &[&PathBuf], taste: Taste| {
+            let items: Vec<_> = paths.iter().map(|p| Item { path: p.to_path_buf(), url: None, start: None }).collect();
+            let options = taste.options();
+            let control = Control::new(Ctx::default(), taste);
+            let link = control.clone();
+            let playing = std::thread::spawn(move || {
+                let hidden = ["--no-config", "--vo=null", "--ao=null", "--force-window=no"];
+                let options: Vec<_> = hidden.into_iter().chain(options.iter().map(String::as_str)).collect();
+                play_controlled(&find_mpv().unwrap(), &items, &options, &link, |_| {}).unwrap();
+            });
+            (control, playing)
+        };
+        let wait = |control: &Control, path: &PathBuf, audio: i64, subtitles: i64| {
+            let begun = Instant::now();
+            let on = |l: &Live, kind| l.tracks.iter().find(|t| t.kind == kind && t.selected).map_or(0, |t| t.id);
+            let right = |l: &Live| l.path.as_ref() == Some(path) && (on(l, Kind::Audio), on(l, Kind::Subtitles)) == (audio, subtitles);
+            while !right(&control.live()) {
+                assert!(begun.elapsed() < Duration::from_secs(10), "{path:?} {audio} {subtitles}: {:?}", control.live());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(400)); // mpv agrees, and it stays so
+            assert!(right(&control.live()), "{path:?}: {:?}", control.live());
+        };
+
+        let (control, playing) = start(&[&a, &b], Taste::default());
+        wait(&control, &a, 1, 1);
+        control.choose_next(Kind::Audio);
+        control.choose(Kind::Subtitles, 2);
+        control.set_volume(35.0);
+        wait(&control, &a, 2, 2);
+        control.send(json!(["playlist-next"]));
+        wait(&control, &b, 2, 2);
+        control.send(json!(["quit"]));
+        playing.join().unwrap();
+
+        let (control, playing) = start(&[&c], control.taste()); // another time
+        wait(&control, &c, 1, 1);
+        assert_eq!(control.live().volume, 35.0);
+        control.choose_next(Kind::Subtitles);
+        control.choose_next(Kind::Subtitles);
+        wait(&control, &c, 1, 0);
+        control.choose_next(Kind::Audio);
+        control.choose_next(Kind::Audio);
+        wait(&control, &c, 1, 0); // around, without a stop at no sound
+        control.choose_next(Kind::Audio);
+        control.send(json!(["quit"]));
+        playing.join().unwrap();
+
+        let (control, playing) = start(&[&a], control.taste());
+        wait(&control, &a, 1, 0);
+        control.send(json!(["quit"]));
+        playing.join().unwrap();
     }
 }

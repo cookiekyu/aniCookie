@@ -191,9 +191,9 @@ impl Cinema {
         } else if pressed(Key::ArrowDown) {
             self.control.louder(-5.0);
         } else if pressed(Key::J) {
-            self.control.send(serde_json::json!(["cycle", "sid"]));
+            self.control.choose_next(Kind::Subtitles);
         } else if pressed(Key::A) {
-            self.control.send(serde_json::json!(["cycle", "aid"]));
+            self.control.choose_next(Kind::Audio);
         } else if pressed(Key::F) {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
         } else if self.fullscreen && pressed(Key::Escape) {
@@ -333,7 +333,7 @@ impl Cinema {
                     ui.add(egui::Label::new(text).selectable(false));
                 }
                 if slider.changed() {
-                    self.control.send(serde_json::json!(["set_property", "volume", volume.round()]));
+                    self.control.set_volume(volume);
                 }
             });
         });
@@ -342,9 +342,9 @@ impl Cinema {
 
     /// Lists what this video has, to switch between.
     fn track_menu(&self, ui: &mut Ui, live: &Live, kind: Kind) {
-        let (name, property, key, none) = match kind {
-            Kind::Audio => ("Audio", "aid", "A", "This video has no sound"),
-            Kind::Subtitles => ("Subtitles", "sid", "J", "This video has no subtitles to choose"),
+        let (name, key, none) = match kind {
+            Kind::Audio => ("Audio", "A", "This video has no sound"),
+            Kind::Subtitles => ("Subtitles", "J", "This video has no subtitles to choose"),
         };
         let tracks: Vec<_> = live.tracks.iter().filter(|t| t.kind == kind).collect();
         let selected = tracks.iter().find(|t| t.selected);
@@ -370,8 +370,7 @@ impl Cinema {
             });
         });
         if now != before {
-            let to = if now == 0 { serde_json::json!("no") } else { serde_json::json!(now) };
-            self.control.send(serde_json::json!(["set_property", property, to]));
+            self.control.choose(kind, now as i64);
         }
     }
 
@@ -413,7 +412,7 @@ impl App {
             return None;
         }
         let screen = Screen::new(self.stage?)?;
-        let control = Control::new(ctx.clone());
+        let control = Control::new(ctx.clone(), self.taste.clone());
         let options = [
             &format!("--wid={}", screen.id()),
             "--osc=no",
@@ -424,7 +423,7 @@ impl App {
             "--keep-open=no",
             "--idle=no",
         ];
-        let seat = Seat { control: control.clone(), options: options.map(str::to_owned).to_vec() };
+        let seat = Seat { control: control.clone(), options: options.map(str::to_owned).into_iter().chain(self.taste.options()).collect() };
         self.cinema = Some(Cinema { control, screen, stream, moved: Some(Instant::now()), mouse: egui::Pos2::ZERO, seeking: None, fullscreen: false, raised: 0.0, asked: None });
         Some(seat)
     }
@@ -481,12 +480,24 @@ impl App {
         }
     }
 
+    /// Keeps what you chose for the next video.
+    fn keep_taste(&mut self, control: &Control) {
+        let taste = control.taste();
+        if taste != self.taste {
+            if let Err(e) = taste.save(&self.taste_path) {
+                self.error(format!("{e:#}"));
+            }
+            self.taste = taste;
+        }
+    }
+
     fn leave_cinema(&mut self, ctx: &egui::Context) {
         let Some(mut cinema) = self.cinema.take() else { return };
         if cinema.fullscreen {
             cinema.set_fullscreen(ctx, false);
         }
         cinema.screen.put(None);
+        self.keep_taste(&cinema.control);
         cinema.control.send(serde_json::json!(["quit"]));
         // Its window has to stay until mpv is done with it.
         self.leaving.push(cinema);
@@ -507,6 +518,7 @@ impl App {
     /// The app is closing: keeps the position, and does not leave mpv behind.
     pub(super) fn close_cinema(&mut self) {
         let Some(cinema) = self.cinema.take() else { return };
+        self.keep_taste(&cinema.control);
         let live = cinema.control.live();
         let path = cinema.stream.clone().or(live.path);
         if let Some(path) = path.filter(|_| live.duration > 0.0 && !live.closed) {

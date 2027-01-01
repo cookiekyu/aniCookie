@@ -48,6 +48,7 @@ python docs\previews\player.py next     # records the one of the next episode
 | `src/library.rs` | Downloaded videos, positions and watched marks |
 | `src/history.rs` | What you finished watching, and when |
 | `src/player.rs` | Runs mpv, steers it and follows its progress |
+| `src/taste.rs` | The volume, audio and subtitles you chose, for the next video |
 | `src/skip.rs` | Where openings and endings are, from chapters or AniSkip |
 | `src/screen.rs` | The window inside the app's window that mpv plays in |
 | `src/stream.rs` | Local video server that feeds mpv during a download |

@@ -39,6 +39,7 @@ use crate::profile::Profile;
 use crate::settings::Settings;
 use crate::skip;
 use crate::stream::Server;
+use crate::taste::Taste;
 use crate::theme::{self, Button, button, checkbox, colors, column, panel, section};
 use crate::titles;
 use crate::wanted::Wanted;
@@ -260,6 +261,9 @@ pub struct App {
     stage: Option<isize>,
     /// The video being watched in the app.
     cinema: Option<cinema::Cinema>,
+    /// What you chose in the player, for the next video.
+    taste: Taste,
+    taste_path: PathBuf,
     /// Those that mpv is still closing.
     leaving: Vec<cinema::Cinema>,
     /// What to go on with once this video is closed.
@@ -362,6 +366,8 @@ impl App {
             playing: HashSet::new(),
             stage: None,
             cinema: None,
+            taste: Taste::load(&dir.join("player.json")),
+            taste_path: dir.join("player.json"),
             leaving: Vec::new(),
             after: None,
             coming: None,

@@ -19,6 +19,7 @@ mod settings;
 mod skip;
 mod storage;
 mod stream;
+mod taste;
 mod theme;
 mod titles;
 mod update;
