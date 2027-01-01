@@ -1,6 +1,6 @@
 //! Records the moving pictures for the README, from the app itself.
 //! `cargo test preview -- --ignored` makes them again in `target/preview`. It needs ffmpeg.
-//! `docs/previews/player.py` records the player.
+//! `docs/previews/player.py` records the player, for which `prepare_streams` makes the data.
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
@@ -83,6 +83,13 @@ impl<'a> Film<'a> {
         self.h.run_steps(3); // so that they have been asked for
         self.wait("covers", |a| !a.art.is_empty() && a.art.values().all(|p| !matches!(p, Picture::Loading)));
         self.h.run_steps(60);
+    }
+
+    /// The real one has the name of the Windows user in it.
+    fn show_other_folder(&mut self) {
+        let app = self.h.state_mut();
+        app.settings.download_dir = r"D:\Anime".into();
+        app.draft.download_dir = app.settings.download_dir.clone();
     }
 
     fn glide(&mut self, to: Pos2) {
@@ -230,8 +237,7 @@ fn preview_watch() {
     f.film(45);
     f.click("← Library");
     f.film(30);
-    // The real one has the name of the Windows user in it.
-    f.h.state_mut().draft.download_dir = r"D:\Anime".into();
+    f.show_other_folder();
     f.click("Settings");
     f.film(25);
     f.click("Appearance");
@@ -251,8 +257,7 @@ fn preview_storage() {
     let _turn = tests::drawing();
     let tmp = tempfile::tempdir().unwrap();
     let mut f = Film::start(tmp.path(), 26903, "storage");
-    // The real one has the name of the Windows user in it.
-    f.h.state_mut().draft.download_dir = r"D:\Anime".into();
+    f.show_other_folder();
     f.h.state_mut().tab = Tab::Settings;
     f.h.state_mut().options.open(options::Category::Storage);
     f.wait("measured", App::is_measured);
@@ -260,18 +265,9 @@ fn preview_storage() {
     f.h.run_steps(60);
     f.film(30);
     f.glide(pos2(700.0, 500.0));
-    // Down to the storage panel.
-    while f.h.get_by_label("Drive C:").rect().top() > 170.0 {
-        let before = f.h.get_by_label("Drive C:").rect().top();
-        f.scroll(120.0);
-        f.film(12);
-        if (before - f.h.get_by_label("Drive C:").rect().top()).abs() < 0.5 {
-            break;
-        }
-    }
     f.film(40);
     let row = f.h.get_by_label("Drive C:").rect();
-    for x in [60.0, 420.0, 1000.0] {
+    for x in [290.0, 600.0, 1100.0] {
         f.glide(pos2(x, row.bottom() + 16.0));
         f.film(40);
     }
@@ -280,4 +276,77 @@ fn preview_storage() {
     f.click("Cancel");
     f.film(20);
     f.end();
+}
+
+#[test]
+#[ignore = "needs a graphics driver and ffmpeg"]
+fn preview_settings() {
+    let _turn = tests::drawing();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut f = Film::start(tmp.path(), 26916, "settings");
+    f.show_other_folder();
+    f.h.state_mut().tab = Tab::Settings;
+    f.h.state_mut().options.open(options::Category::Appearance);
+    f.h.run_steps(60);
+    f.film(40);
+    for category in ["Searching", "Downloads", "Watching"] {
+        // The last one, because the top bar has Downloads too.
+        let link = f.h.get_all_by_label(category).last().unwrap().rect().center();
+        f.glide(link);
+        f.press();
+        f.film(45);
+    }
+    f.click("Search settings");
+    f.type_text("speed");
+    f.film(70);
+    for _ in 0.."speed".len() {
+        f.h.key_press(Key::Backspace);
+        f.film(3);
+    }
+    f.type_text("subtitles");
+    f.film(90);
+    f.end();
+}
+
+/// Makes the data folder of an app that is streaming two episodes, for `player.py`. `PREVIEW_DIR` has
+/// `1.torrent` and `2.torrent`, and the videos they are of.
+#[test]
+#[ignore = "only for docs/previews/player.py"]
+fn prepare_streams() {
+    let Ok(root) = std::env::var("PREVIEW_DIR").map(PathBuf::from) else {
+        return; // all ignored tests are running, not player.py
+    };
+    let dir = root.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = Settings { download_dir: root.join("files"), port_forwarding: false, port: 26904, updates: false, aniskip: false, ..Default::default() };
+    settings.save(&dir.join("settings.json")).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, &dir).unwrap();
+    let show = serde_json::json!({ "id": 7, "title": { "romaji": "Moonlit Road" }, "format": "TV", "status": "FINISHED", "episodes": 12 });
+    app.shows.set(&["moonlitroad|1|0".into()], Show::from_json(&show), true).unwrap();
+    for n in [2, 1] {
+        let data = std::fs::read(root.join(format!("{n}.torrent"))).unwrap();
+        let info = read_torrent(&data).unwrap();
+        let file = &info.files[0];
+        let save_path = app.streams_dir.join(format!("{}-{n}", info.id));
+        std::fs::create_dir_all(&save_path).unwrap();
+        let path = save_path.join(&file.path);
+        std::fs::copy(root.join(&file.path), &path).unwrap();
+        let video = Finished { path: path.clone(), group: info.name.clone(), size: file.size as u64 };
+        app.library.add_stream(video, StreamSource { torrent: info.id.clone(), index: file.index });
+        if n == 1 {
+            app.library.set_progress(&path, 69.5, 80.0, false); // almost over
+        }
+        app.engine.send(crate::engine::Command::Stream { data: Some(data), id: info.id, index: file.index, save_path });
+    }
+    app.library.save().unwrap();
+    let complete = |a: &App| a.streams.len() == 2 && a.streams.iter().all(|t| t.progress >= 1.0);
+    for _ in 0..200 {
+        app.handle_events(&ctx);
+        if complete(&app) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(complete(&app), "the videos do not fit their torrents");
 }

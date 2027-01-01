@@ -1,12 +1,13 @@
-"""Records docs/previews/player.gif from the real app, because a test has no window that mpv can play in.
+"""Records player.gif and next.gif from the real app, because a test has no window that mpv can play in.
 
     cargo build --release
-    python docs/previews/player.py
+    python docs/previews/player.py          # the player
+    python docs/previews/player.py next     # going on with the next episode
 
-Needs Windows, Python, mpv and ffmpeg. The app opens for about 30 seconds with a data folder of
+They are saved to target/preview. Needs Windows, Python, mpv and ffmpeg. The app opens for about 30 seconds with a data folder of
 its own. Do not cover it with the mouse. The video is drawn here, so it belongs to nobody else.
 """
-import ctypes as C, ctypes.wintypes as W, json, os, subprocess, sys, tempfile, time
+import ctypes as C, ctypes.wintypes as W, hashlib, json, os, subprocess, sys, tempfile, time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 OUT = os.path.join(ROOT, "target", "preview")
@@ -81,7 +82,7 @@ ARROW = ["X", "XX", "X.X", "X..X", "X...X", "X....X", "X.....X", "X......X", "X.
 
 
 class Film:
-    def __init__(self, app, window):
+    def __init__(self, app, window, name):
         self.window, self.mouse, self.odd = window, (640, 330), 0
         self.app = kernel.OpenProcess(0x800, 0, app)
         r = W.RECT()
@@ -91,7 +92,7 @@ class Film:
         self.bits = C.c_void_p()
         head = Header(40, self.w, -self.h, 1, 32)
         gdi.SelectObject(self.dc, gdi.CreateDIBSection(self.dc, C.byref(head), 0, C.byref(self.bits), None, 0))
-        self.raw = f"{OUT}/player.mkv"
+        self.gif, self.raw = f"{OUT}/{name}.gif", f"{OUT}/{name}.mkv"
         self.pipe = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr0", "-s", f"{self.w}x{self.h}", "-r", str(FPS), "-i", "-",
                                       "-c:v", "libx264rgb", "-preset", "ultrafast", "-crf", "0", self.raw], stdin=subprocess.PIPE)
         self.due = time.perf_counter()
@@ -159,7 +160,7 @@ class Film:
         self.pipe.stdin.close()
         self.pipe.wait()
         looks = "scale=1000:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=none:diff_mode=rectangle"
-        ffmpeg("-i", self.raw, "-filter_complex", looks, f"{OUT}/player.gif")
+        ffmpeg("-i", self.raw, "-filter_complex", looks, self.gif)
 
 
 def windows(pid):
@@ -177,35 +178,77 @@ def windows(pid):
     return found
 
 
+def torrent(video, to):
+    with open(video, "rb") as f:
+        data = f.read()
+    part, name = 1 << 18, os.path.basename(video).encode()
+    sums = b"".join(hashlib.sha1(data[i:i + part]).digest() for i in range(0, len(data), part))
+    with open(to, "wb") as f:
+        f.write(b"d4:infod6:lengthi%de4:name%d:%s12:piece lengthi%de6:pieces%d:%see" % (len(data), len(name), name, part, len(sums), sums))
+
+
+def downloads(tmp):
+    """Three downloaded episodes, the first one started."""
+    data, folder = os.path.join(tmp, "data"), os.path.join(tmp, SHOW)
+    os.makedirs(data)
+    os.makedirs(folder)
+    files = [os.path.join(folder, f"[Group] {SHOW} - {n:02} [1080p].mkv") for n in (1, 2, 3)]
+    scene(tmp, files)
+    json.dump(dict(download_dir=tmp, port=26904, port_forwarding=False, anilist=False, updates=False, resolution=[1280, 720]), open(f"{data}/settings.json", "w"))
+    json.dump([dict(path=f, group=SHOW, size=os.path.getsize(f), position=0 if i else 14.0, duration=0 if i else 80.0) for i, f in enumerate(files)], open(f"{data}/library.json", "w"))
+
+
+def streams(tmp):
+    """Two streamed episodes, the first one almost over."""
+    files = [os.path.join(tmp, f"[Group] {SHOW} - {n:02} [1080p].mkv") for n in (1, 2)]
+    scene(tmp, files)
+    with open(files[1], "ab") as f:
+        f.write(b"\xec\x81\0")  # an empty element, or both would be the same torrent
+    for n, video in enumerate(files, 1):
+        torrent(video, os.path.join(tmp, f"{n}.torrent"))
+    subprocess.run(["cargo", "test", "--locked", "-q", "prepare_streams", "--", "--ignored"], cwd=ROOT, env=dict(os.environ, PREVIEW_DIR=tmp), stdout=subprocess.DEVNULL, check=True)
+
+
 def main():
+    name = "next" if sys.argv[1:] == ["next"] else "player"
+    prepare, film = (streams, act_next) if name == "next" else (downloads, act)
     declare()
     os.makedirs(OUT, exist_ok=True)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        data, folder = os.path.join(tmp, "data"), os.path.join(tmp, SHOW)
-        os.makedirs(data)
-        os.makedirs(folder)
-        files = [os.path.join(folder, f"[Group] {SHOW} - {n:02} [1080p].mkv") for n in (1, 2, 3)]
-        scene(tmp, files)
-        json.dump(dict(download_dir=tmp, port=26904, port_forwarding=False, anilist=False, updates=False, resolution=[1280, 720]), open(f"{data}/settings.json", "w"))
-        json.dump([dict(path=f, group=SHOW, size=os.path.getsize(f), position=0 if i else 14.0, duration=0 if i else 80.0) for i, f in enumerate(files)], open(f"{data}/library.json", "w"))
-        app = subprocess.Popen([os.path.join(ROOT, "target", "release", "anicookie.exe")], env=dict(os.environ, ANICOOKIE_DIR=data), stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        prepare(tmp)
+        app = subprocess.Popen([os.path.join(ROOT, "target", "release", "anicookie.exe")], env=dict(os.environ, ANICOOKIE_DIR=os.path.join(tmp, "data")), stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         try:
             while not windows(app.pid):
                 time.sleep(0.1)
             time.sleep(2.5)
-            f = Film(app.pid, windows(app.pid)[0])
-            act(f)
+            f = Film(app.pid, windows(app.pid)[0], name)
+            film(f)
             f.end()
         finally:
             app.kill()
 
 
-def act(f):
+def start(f):
     for x, y in [(320, 33), (110, 300), (122, 424)]:  # Watch, the show, Resume
         f.mouse = x, y
         l = f.at()
         f.send((0x200, 0, l), (0x201, 1, l), (0x202, 0, l))
         time.sleep(1)
+
+
+def act_next(f):
+    start(f)
+    f.mouse, f.due = (640, 330), time.perf_counter()
+    f.film(3.2)
+    f.click(1177, 587)  # Play episode 2
+    f.film(1.6)
+    f.go(560, 380)  # for its name to show
+    f.film(1.6)
+    f.film(0.5)
+
+
+def act(f):
+    start(f)
     time.sleep(1)
     f.mouse, f.due = (640, 330), time.perf_counter()
     f.film(0.6)
